@@ -1,0 +1,17 @@
+# Phase 1 web UI configuration (SPEC.md 11).
+#
+# There is no authentication, so the validator accepts only host 127.0.0.1,
+# share false and event_concurrency 1. Reach the UI over SSH port forwarding.
+# Upload limits live in configs/input.yaml, not here.
+web:
+  host: 127.0.0.1
+  port: 7860
+  share: false
+  event_concurrency: 1
+  show_raw_response: true
+  show_runtime_metrics: true
+  synthetic_notice: true
+  temp_dir: .runtime/gradio-temp
+  cleanup_temp_on_start: true
+  max_temp_age_hours: 24
+  analytics_enabled: false

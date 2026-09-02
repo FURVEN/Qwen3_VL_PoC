@@ -1,0 +1,28 @@
+# Windows local development lockfile (SPEC.md 3, 6).
+#
+# Scope: CPU-only work that does not need model weights, which is every unit
+# test for Steps 1 to 4. Verified on Windows 11 with CPython 3.14.7 on
+# 2026-09-02 by installing this exact set and running `pytest -q`.
+#
+# Not included yet:
+# - gradio and its dependencies. It is needed first at Step 5 for the web UI
+#   handler tests; gradio 6.26.0 resolves cleanly on this interpreter, checked
+#   with `pip install --dry-run`. It is added here when Step 5 lands.
+# - torch, torchvision, transformers, accelerate. GPU-only, pinned separately in
+#   requirements-runpod.lock.txt from Step 3. Never mix the two files.
+#
+# Install with:
+#   python -m venv .venv
+#   .venv\Scripts\python.exe -m pip install -r requirements-local.lock.txt
+
+# Direct dependencies
+pillow==12.3.0
+PyYAML==6.0.3
+pytest==9.1.1
+
+# Transitive dependencies of pytest
+colorama==0.4.6
+iniconfig==2.3.0
+packaging==26.3
+pluggy==1.6.0
+Pygments==2.21.0

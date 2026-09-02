@@ -1,0 +1,21 @@
+# Optional comparison model (SPEC.md 7).
+# Identical to configs/model-8b.yaml except for model.id, so that a comparison
+# run differs only by the model itself.
+model:
+  id: Qwen/Qwen3-VL-4B-Instruct
+  revision: main
+  device: cuda
+  dtype: bfloat16
+  device_map: auto
+  allow_cpu_offload: false
+  attn_implementation: sdpa
+  trust_remote_code: false
+  quantization: null
+
+image:
+  min_pixels: 65536
+  max_pixels: 4194304
+
+generation:
+  max_new_tokens: 1024
+  do_sample: false

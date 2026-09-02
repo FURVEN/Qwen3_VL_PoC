@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qwen3-vl-poc"
+version = "0.1.0"
+description = "Qwen3-VL document extraction baseline PoC (Phase 1)"
+requires-python = ">=3.11"
+
+# Runtime dependencies shared by every command. Ranges only; exact versions are
+# pinned per platform in requirements-local.lock.txt and, from Step 3,
+# requirements-runpod.lock.txt (SPEC.md 6).
+#
+# PyYAML  - every config and the schema are YAML (SPEC.md 6).
+# Pillow  - image decoding plus the format, dimension and decode-pixel checks
+#           in the input contract (SPEC.md 8), and synthetic rendering (SPEC.md 4).
+dependencies = [
+    "PyYAML>=6.0,<7",
+    "Pillow>=10.4,<13",
+]
+
+[project.optional-dependencies]
+# pytest - unit and GPU smoke tests (SPEC.md 19).
+dev = [
+    "pytest>=8.0,<10",
+]
+
+# GPU inference stack, installed on RunPod only (SPEC.md 3, 6).
+# transformers  - Qwen3VLForConditionalGeneration and AutoProcessor. Qwen3-VL
+#                 requires >=4.57; the intended Phase 1 pin is 5.16.1, confirmed
+#                 against the RunPod CUDA build in Step 3.
+# torch/torchvision - must match the RunPod CUDA driver; the exact pair is fixed
+#                 in requirements-runpod.lock.txt, not here.
+# accelerate    - required by device_map: auto (SPEC.md 6).
+gpu = [
+    "transformers>=4.57,<6",
+    "torch>=2.4,<3",
+    "torchvision>=0.19,<1",
+    "accelerate>=1.0,<2",
+]
+
+# Phase 1 web UI. Isolated to src/web_app.py and removed in Phase 3 (SPEC.md 11).
+# The intended Phase 1 pin is gradio 6.26.0.
+web = [
+    "gradio>=6.26,<7",
+]
+
+[tool.setuptools]
+packages = ["src"]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+# GPU smoke tests need CUDA and model weights, so `pytest -q` skips them.
+# `pytest -q -m gpu` overrides this marker expression and runs only those.
+addopts = "-m 'not gpu'"
+markers = [
+    "gpu: requires a CUDA GPU and downloaded model weights (RunPod only)",
+]

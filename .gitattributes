@@ -1,0 +1,22 @@
+# Normalize text files to LF in the repository and in the working tree.
+# Prompt and config files are hashed byte-for-byte (SPEC.md 9, 13), so their
+# line endings must not depend on the operating system.
+* text=auto eol=lf
+
+*.md    text eol=lf
+*.py    text eol=lf
+*.toml  text eol=lf
+*.txt   text eol=lf
+*.yaml  text eol=lf
+*.yml   text eol=lf
+*.json  text eol=lf
+*.jsonl text eol=lf
+*.csv   text eol=lf
+*.cfg   text eol=lf
+*.ini   text eol=lf
+
+*.ttf  binary
+*.otf  binary
+*.png  binary
+*.jpg  binary
+*.jpeg binary

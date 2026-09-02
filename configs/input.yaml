@@ -1,0 +1,15 @@
+# Single source of truth for input validation (SPEC.md 8).
+# Shared by CLI infer, batch baseline and the web UI.
+#
+# max_decode_pixels guards against malicious or degenerate compressed images and
+# is deliberately different from model image.max_pixels, which caps the
+# inference resolution handed to the processor.
+version: input-v1
+input:
+  allowed_extensions: [".png", ".jpg", ".jpeg"]
+  max_file_mb: 10
+  max_width: 10000
+  max_height: 10000
+  max_decode_pixels: 40000000
+  verify_actual_format: true
+  apply_exif_orientation: true

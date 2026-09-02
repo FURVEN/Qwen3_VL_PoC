@@ -1,0 +1,27 @@
+# Evaluation contract (SPEC.md 12).
+#
+# Normalization is applied identically to ground truth and candidate values.
+# Rules run in array order: the default list first, then the per-field list.
+# No fuzzy matching, and no pass/fail threshold.
+version: evaluation-v1
+normalization:
+  default:
+    - name: strip
+    - name: collapse_whitespace
+  fields:
+    date:
+      - name: date_to_iso
+        input_formats: ["%Y-%m-%d", "%Y/%m/%d", "%d-%m-%Y"]
+        on_error: keep_original
+    currency:
+      - name: uppercase
+    total_amount:
+      - name: strip_currency_symbols
+      - name: remove_group_separators
+      - name: to_integer
+        on_error: keep_original
+
+metrics:
+  p95_method: nearest_rank
+  fuzzy_matching: false
+  estimated_cost_per_document: null

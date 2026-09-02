@@ -1,0 +1,42 @@
+# Synthetic dataset generation contract (SPEC.md 4, 5).
+#
+# All values are produced by a test-only generator. No real person, company or
+# account may be represented. document_type must match configs/schema.yaml.
+version: synthetic-invoice-v1
+generator:
+  version: "1"
+  output_dir: data/synthetic
+  default_count: 20
+  default_seed: 20260826
+  document_type: synthetic_invoice
+  template_id: invoice-v1
+  schema_path: configs/schema.yaml
+  font:
+    path: assets/fonts/DejaVuSans.ttf
+    min_size: 18
+    max_size: 28
+  watermark:
+    enabled: true
+    text: SYNTHETIC TEST DATA
+  variations:
+    margin_px: [40, 80]
+    row_count: [1, 5]
+    rotation_degrees: [-2.0, 2.0]
+    skew_ratio: [-0.01, 0.01]
+    blur_radius: [0.0, 1.0]
+    gaussian_noise_std: [0.0, 8.0]
+    jpeg_quality: [70, 95]
+    brightness_factor: [0.85, 1.15]
+    contrast_factor: [0.85, 1.15]
+    shadow_probability: 0.2
+    optional_field_omit_probability: 0.2
+
+split:
+  train: 0.0
+  validation: 0.0
+  test: 1.0
+
+privacy_scan:
+  version: "1"
+  enabled: true
+  rule_ids: [email, kr_phone, kr_rrn, account_candidate]

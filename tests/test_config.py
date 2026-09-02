@@ -1,0 +1,596 @@
+"""Config loading and validation tests (SPEC.md 19).
+
+These tests never download model weights and never need a GPU. Each test copies
+the real repository configs into a temporary directory and mutates one value, so
+the committed configs are exercised as well as the failure paths.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import shutil
+from pathlib import Path
+from typing import Any, Callable
+
+import pytest
+import yaml
+
+from src import config
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+# --- Helpers ---------------------------------------------------------------
+
+
+def _read_yaml(path: Path) -> dict[str, Any]:
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def _write_yaml(path: Path, data: dict[str, Any]) -> None:
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+
+
+def _patch_yaml(path: Path, mutate: Callable[[dict[str, Any]], None]) -> None:
+    data = _read_yaml(path)
+    mutate(data)
+    _write_yaml(path, data)
+
+
+def _load_all(root: Path, **overrides: Any) -> config.AppConfig:
+    kwargs: dict[str, Any] = {
+        "model_config_path": root / "configs" / "model-8b.yaml",
+        "input_config_path": root / "configs" / "input.yaml",
+        "schema_path": root / "configs" / "schema.yaml",
+        "prompt_path": root / "prompts" / "extraction-v1.txt",
+        "dataset_config_path": root / "configs" / "dataset.yaml",
+        "evaluation_config_path": root / "configs" / "evaluation.yaml",
+        "web_config_path": root / "configs" / "web.yaml",
+    }
+    kwargs.update(overrides)
+    return config.load_all(**kwargs)
+
+
+@pytest.fixture
+def sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A writable copy of the committed configs, with the CWD pointed at it."""
+    shutil.copytree(REPO_ROOT / "configs", tmp_path / "configs")
+    shutil.copytree(REPO_ROOT / "prompts", tmp_path / "prompts")
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
+
+
+# --- Committed configs load and cross-validate -----------------------------
+
+
+def test_committed_configs_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(REPO_ROOT)
+    loaded = _load_all(REPO_ROOT)
+
+    assert loaded.model.model.id == "Qwen/Qwen3-VL-8B-Instruct"
+    assert loaded.model.model.dtype == "bfloat16"
+    assert loaded.model.model.allow_cpu_offload is False
+    assert loaded.model.model.quantization is None
+    assert loaded.model.generation.do_sample is False
+    assert loaded.input.allowed_extensions == (".png", ".jpg", ".jpeg")
+    assert loaded.schema.document_type == "synthetic_invoice"
+    assert loaded.dataset is not None and loaded.dataset.split.test == 1.0
+    assert loaded.evaluation is not None and loaded.evaluation.fuzzy_matching is False
+    assert loaded.web is not None and loaded.web.host == "127.0.0.1"
+    assert loaded.unknown_keys == ()
+
+
+def test_comparison_model_config_differs_only_by_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SPEC.md 7: a 4B run must differ from 8B only by the model itself."""
+    monkeypatch.chdir(REPO_ROOT)
+    eight = config.load_model_config(REPO_ROOT / "configs" / "model-8b.yaml")
+    four = config.load_model_config(REPO_ROOT / "configs" / "model-4b.yaml")
+
+    assert four.model.id == "Qwen/Qwen3-VL-4B-Instruct"
+    assert eight.image == four.image
+    assert eight.generation == four.generation
+
+
+def test_schema_fields_and_required_flags(sandbox: Path) -> None:
+    schema = config.load_schema_config(sandbox / "configs" / "schema.yaml")
+
+    assert schema.version == "synthetic-invoice-v1"
+    assert schema.field_names == (
+        "invoice_no",
+        "date",
+        "supplier",
+        "currency",
+        "total_amount",
+        "reference_note",
+    )
+    total_amount = schema.field("total_amount")
+    assert total_amount is not None and total_amount.type == "integer"
+    reference_note = schema.field("reference_note")
+    assert reference_note is not None and reference_note.required is False
+
+
+def test_load_all_without_optional_configs(sandbox: Path) -> None:
+    loaded = _load_all(
+        sandbox,
+        dataset_config_path=None,
+        evaluation_config_path=None,
+        web_config_path=None,
+    )
+
+    assert loaded.dataset is None
+    assert loaded.evaluation is None
+    assert loaded.web is None
+
+
+# --- Prompt identity -------------------------------------------------------
+
+
+def test_prompt_version_and_hash(sandbox: Path) -> None:
+    path = sandbox / "prompts" / "extraction-v1.txt"
+    prompt = config.load_prompt(path)
+
+    assert prompt.version == "extraction-v1"
+    assert prompt.sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert prompt.text.count(config.PROMPT_PLACEHOLDER) == 1
+
+
+def test_prompt_without_placeholder_is_rejected(sandbox: Path) -> None:
+    path = sandbox / "prompts" / "extraction-v1.txt"
+    path.write_text("Extract the fields.\n", encoding="utf-8")
+
+    with pytest.raises(config.ConfigError, match="exactly once"):
+        config.load_prompt(path)
+
+
+def test_prompt_with_duplicate_placeholder_is_rejected(sandbox: Path) -> None:
+    path = sandbox / "prompts" / "extraction-v1.txt"
+    path.write_text(
+        f"{config.PROMPT_PLACEHOLDER}\n{config.PROMPT_PLACEHOLDER}\n", encoding="utf-8"
+    )
+
+    with pytest.raises(config.ConfigError, match="found 2"):
+        config.load_prompt(path)
+
+
+def test_prompt_with_unknown_placeholder_is_rejected(sandbox: Path) -> None:
+    path = sandbox / "prompts" / "extraction-v1.txt"
+    path.write_text(
+        f"{config.PROMPT_PLACEHOLDER} and {{{{DOCUMENT_TYPE}}}}\n", encoding="utf-8"
+    )
+
+    with pytest.raises(config.ConfigError, match="unknown placeholder"):
+        config.load_prompt(path)
+
+
+def test_missing_prompt_file_is_rejected(sandbox: Path) -> None:
+    with pytest.raises(config.ConfigError, match="prompt file not found"):
+        config.load_prompt(sandbox / "prompts" / "missing.txt")
+
+
+# --- Forward compatibility (SPEC.md 2.4) -----------------------------------
+
+
+def test_unknown_top_level_section_is_accepted(sandbox: Path) -> None:
+    path = sandbox / "configs" / "model-8b.yaml"
+    _patch_yaml(path, lambda data: data.update({"training": {"lora_rank": 16}}))
+
+    loaded = config.load_model_config(path)
+
+    assert loaded.model.id == "Qwen/Qwen3-VL-8B-Instruct"
+    assert any("training" in entry for entry in loaded.unknown_keys)
+
+
+def test_unknown_key_inside_known_section_is_accepted(sandbox: Path) -> None:
+    path = sandbox / "configs" / "model-8b.yaml"
+    _patch_yaml(path, lambda data: data["model"].update({"adapter_path": "x"}))
+
+    loaded = config.load_model_config(path)
+
+    assert any("model.adapter_path" in entry for entry in loaded.unknown_keys)
+
+
+def test_unknown_keys_are_aggregated_by_load_all(sandbox: Path) -> None:
+    _patch_yaml(
+        sandbox / "configs" / "model-8b.yaml",
+        lambda data: data["model"].update({"adapter_path": "x"}),
+    )
+    _patch_yaml(
+        sandbox / "configs" / "web.yaml",
+        lambda data: data["web"].update({"theme": "dark"}),
+    )
+
+    loaded = _load_all(sandbox)
+
+    assert any("model.adapter_path" in entry for entry in loaded.unknown_keys)
+    assert any("web.theme" in entry for entry in loaded.unknown_keys)
+
+
+# --- Structural errors -----------------------------------------------------
+
+
+def test_missing_required_key_is_reported(sandbox: Path) -> None:
+    path = sandbox / "configs" / "model-8b.yaml"
+    _patch_yaml(path, lambda data: data["model"].pop("dtype"))
+
+    with pytest.raises(config.ConfigError, match="'model.dtype' is required"):
+        config.load_model_config(path)
+
+
+def test_all_errors_are_reported_together(sandbox: Path) -> None:
+    path = sandbox / "configs" / "model-8b.yaml"
+
+    def mutate(data: dict[str, Any]) -> None:
+        data["model"].pop("dtype")
+        data["generation"].pop("max_new_tokens")
+
+    _patch_yaml(path, mutate)
+
+    with pytest.raises(config.ConfigError) as excinfo:
+        config.load_model_config(path)
+
+    message = str(excinfo.value)
+    assert "'model.dtype' is required" in message
+    assert "'generation.max_new_tokens' is required" in message
+
+
+def test_wrong_type_is_reported(sandbox: Path) -> None:
+    path = sandbox / "configs" / "model-8b.yaml"
+    _patch_yaml(path, lambda data: data["generation"].update({"max_new_tokens": "1024"}))
+
+    with pytest.raises(config.ConfigError, match="must be an integer, got str"):
+        config.load_model_config(path)
+
+
+def test_boolean_is_not_accepted_as_integer(sandbox: Path) -> None:
+    path = sandbox / "configs" / "model-8b.yaml"
+    _patch_yaml(path, lambda data: data["generation"].update({"max_new_tokens": True}))
+
+    with pytest.raises(config.ConfigError, match="must be an integer, got bool"):
+        config.load_model_config(path)
+
+
+def test_value_outside_choices_is_reported(sandbox: Path) -> None:
+    path = sandbox / "configs" / "model-8b.yaml"
+    _patch_yaml(path, lambda data: data["model"].update({"dtype": "int4"}))
+
+    with pytest.raises(config.ConfigError, match="must be one of"):
+        config.load_model_config(path)
+
+
+def test_missing_config_file_is_reported(sandbox: Path) -> None:
+    with pytest.raises(config.ConfigError, match="config file not found"):
+        config.load_model_config(sandbox / "configs" / "model-70b.yaml")
+
+
+def test_invalid_yaml_is_reported(sandbox: Path) -> None:
+    path = sandbox / "configs" / "model-8b.yaml"
+    path.write_text("model: [unclosed\n", encoding="utf-8")
+
+    with pytest.raises(config.ConfigError, match="is not valid YAML"):
+        config.load_model_config(path)
+
+
+def test_non_mapping_yaml_is_reported(sandbox: Path) -> None:
+    path = sandbox / "configs" / "model-8b.yaml"
+    path.write_text("- one\n- two\n", encoding="utf-8")
+
+    with pytest.raises(config.ConfigError, match="top level must be a mapping"):
+        config.load_model_config(path)
+
+
+def test_empty_yaml_is_reported(sandbox: Path) -> None:
+    path = sandbox / "configs" / "model-8b.yaml"
+    path.write_text("", encoding="utf-8")
+
+    with pytest.raises(config.ConfigError, match="is empty"):
+        config.load_model_config(path)
+
+
+# --- Model section rules ---------------------------------------------------
+
+
+def test_quantization_must_be_null_in_phase_1(sandbox: Path) -> None:
+    path = sandbox / "configs" / "model-8b.yaml"
+    _patch_yaml(path, lambda data: data["model"].update({"quantization": "4bit"}))
+
+    with pytest.raises(config.ConfigError, match="must be null in Phase 1"):
+        config.load_model_config(path)
+
+
+def test_min_pixels_above_max_pixels_is_rejected(sandbox: Path) -> None:
+    path = sandbox / "configs" / "model-8b.yaml"
+    _patch_yaml(path, lambda data: data["image"].update({"min_pixels": 8_388_608}))
+
+    with pytest.raises(config.ConfigError, match="must be <="):
+        config.load_model_config(path)
+
+
+def test_null_pixel_bounds_are_allowed(sandbox: Path) -> None:
+    path = sandbox / "configs" / "model-8b.yaml"
+
+    def mutate(data: dict[str, Any]) -> None:
+        data["image"]["min_pixels"] = None
+        data["image"]["max_pixels"] = None
+
+    _patch_yaml(path, mutate)
+    loaded = config.load_model_config(path)
+
+    assert loaded.image.min_pixels is None
+    assert loaded.image.max_pixels is None
+
+
+# --- Input contract --------------------------------------------------------
+
+
+def test_allowed_extensions_must_include_the_dot(sandbox: Path) -> None:
+    path = sandbox / "configs" / "input.yaml"
+    _patch_yaml(path, lambda data: data["input"].update({"allowed_extensions": ["png"]}))
+
+    with pytest.raises(config.ConfigError, match="must start with"):
+        config.load_input_config(path)
+
+
+def test_allowed_extensions_must_be_lowercase(sandbox: Path) -> None:
+    path = sandbox / "configs" / "input.yaml"
+    _patch_yaml(
+        path, lambda data: data["input"].update({"allowed_extensions": [".PNG"]})
+    )
+
+    with pytest.raises(config.ConfigError, match="must be lowercase"):
+        config.load_input_config(path)
+
+
+def test_max_file_bytes_is_derived_from_megabytes(sandbox: Path) -> None:
+    loaded = config.load_input_config(sandbox / "configs" / "input.yaml")
+
+    assert loaded.max_file_bytes == 10 * 1024 * 1024
+
+
+def test_inference_pixel_cap_above_decode_cap_is_rejected(sandbox: Path) -> None:
+    """SPEC.md 8: the inference cap can never exceed the decode guard."""
+    _patch_yaml(
+        sandbox / "configs" / "input.yaml",
+        lambda data: data["input"].update({"max_decode_pixels": 1_000_000}),
+    )
+
+    with pytest.raises(config.ConfigError, match="max_decode_pixels"):
+        _load_all(sandbox)
+
+
+# --- Web config (SPEC.md 11) -----------------------------------------------
+
+
+def test_web_host_must_be_loopback(sandbox: Path) -> None:
+    path = sandbox / "configs" / "web.yaml"
+    _patch_yaml(path, lambda data: data["web"].update({"host": "0.0.0.0"}))
+
+    with pytest.raises(config.ConfigError, match="'web.host' must be"):
+        config.load_web_config(path)
+
+
+def test_web_share_must_be_false(sandbox: Path) -> None:
+    path = sandbox / "configs" / "web.yaml"
+    _patch_yaml(path, lambda data: data["web"].update({"share": True}))
+
+    with pytest.raises(config.ConfigError, match="'web.share' must be"):
+        config.load_web_config(path)
+
+
+def test_web_event_concurrency_must_be_one(sandbox: Path) -> None:
+    path = sandbox / "configs" / "web.yaml"
+    _patch_yaml(path, lambda data: data["web"].update({"event_concurrency": 4}))
+
+    with pytest.raises(config.ConfigError, match="'web.event_concurrency' must be"):
+        config.load_web_config(path)
+
+
+def test_web_port_must_be_in_range(sandbox: Path) -> None:
+    path = sandbox / "configs" / "web.yaml"
+    _patch_yaml(path, lambda data: data["web"].update({"port": 70000}))
+
+    with pytest.raises(config.ConfigError, match="'web.port' must be <="):
+        config.load_web_config(path)
+
+
+# --- Dataset config (SPEC.md 5) --------------------------------------------
+
+
+def test_split_ratios_must_sum_to_one(sandbox: Path) -> None:
+    path = sandbox / "configs" / "dataset.yaml"
+    _patch_yaml(path, lambda data: data["split"].update({"test": 0.5}))
+
+    with pytest.raises(config.ConfigError, match="must sum to 1.0"):
+        config.load_dataset_config(path)
+
+
+def test_variation_range_must_be_ordered(sandbox: Path) -> None:
+    path = sandbox / "configs" / "dataset.yaml"
+    _patch_yaml(
+        path,
+        lambda data: data["generator"]["variations"].update({"jpeg_quality": [95, 70]}),
+    )
+
+    with pytest.raises(config.ConfigError, match=r"must be ordered \[low, high\]"):
+        config.load_dataset_config(path)
+
+
+def test_probability_above_one_is_rejected(sandbox: Path) -> None:
+    path = sandbox / "configs" / "dataset.yaml"
+    _patch_yaml(
+        path,
+        lambda data: data["generator"]["variations"].update(
+            {"shadow_probability": 1.5}
+        ),
+    )
+
+    with pytest.raises(config.ConfigError, match="must be <= 1.0"):
+        config.load_dataset_config(path)
+
+
+def test_font_size_range_must_be_ordered(sandbox: Path) -> None:
+    path = sandbox / "configs" / "dataset.yaml"
+    _patch_yaml(path, lambda data: data["generator"]["font"].update({"min_size": 40}))
+
+    with pytest.raises(config.ConfigError, match="font.min_size"):
+        config.load_dataset_config(path)
+
+
+def test_dataset_document_type_must_match_schema(sandbox: Path) -> None:
+    _patch_yaml(
+        sandbox / "configs" / "dataset.yaml",
+        lambda data: data["generator"].update({"document_type": "synthetic_receipt"}),
+    )
+
+    with pytest.raises(config.ConfigError, match="does not match"):
+        _load_all(sandbox)
+
+
+def test_dataset_schema_path_must_match_loaded_schema(sandbox: Path) -> None:
+    other = sandbox / "configs" / "schema-other.yaml"
+    shutil.copy(sandbox / "configs" / "schema.yaml", other)
+    _patch_yaml(
+        sandbox / "configs" / "dataset.yaml",
+        lambda data: data["generator"].update(
+            {"schema_path": "configs/schema-other.yaml"}
+        ),
+    )
+
+    with pytest.raises(config.ConfigError, match="must use one schema"):
+        _load_all(sandbox)
+
+
+# --- Evaluation config (SPEC.md 12) ----------------------------------------
+
+
+def test_normalization_field_must_exist_in_schema(sandbox: Path) -> None:
+    _patch_yaml(
+        sandbox / "configs" / "evaluation.yaml",
+        lambda data: data["normalization"]["fields"].update(
+            {"tax_amount": [{"name": "strip"}]}
+        ),
+    )
+
+    with pytest.raises(config.ConfigError, match="is not a field in"):
+        _load_all(sandbox)
+
+
+def test_unknown_normalization_rule_is_rejected(sandbox: Path) -> None:
+    path = sandbox / "configs" / "evaluation.yaml"
+    _patch_yaml(
+        path, lambda data: data["normalization"]["default"].append({"name": "titlecase"})
+    )
+
+    with pytest.raises(config.ConfigError, match="must be one of"):
+        config.load_evaluation_config(path)
+
+
+def test_to_integer_requires_an_integer_field(sandbox: Path) -> None:
+    _patch_yaml(
+        sandbox / "configs" / "evaluation.yaml",
+        lambda data: data["normalization"]["fields"].update(
+            {"supplier": [{"name": "to_integer"}]}
+        ),
+    )
+
+    with pytest.raises(config.ConfigError, match="declares that field as 'string'"):
+        _load_all(sandbox)
+
+
+def test_date_to_iso_requires_input_formats(sandbox: Path) -> None:
+    path = sandbox / "configs" / "evaluation.yaml"
+    _patch_yaml(
+        path,
+        lambda data: data["normalization"]["fields"].update(
+            {"date": [{"name": "date_to_iso"}]}
+        ),
+    )
+
+    with pytest.raises(config.ConfigError, match=r"input_formats' is required"):
+        config.load_evaluation_config(path)
+
+
+def test_on_error_is_rejected_for_rules_that_ignore_it(sandbox: Path) -> None:
+    path = sandbox / "configs" / "evaluation.yaml"
+    _patch_yaml(
+        path,
+        lambda data: data["normalization"]["default"].append(
+            {"name": "uppercase", "on_error": "keep_original"}
+        ),
+    )
+
+    with pytest.raises(config.ConfigError, match="is not supported by rule"):
+        config.load_evaluation_config(path)
+
+
+def test_fuzzy_matching_must_stay_disabled(sandbox: Path) -> None:
+    path = sandbox / "configs" / "evaluation.yaml"
+    _patch_yaml(path, lambda data: data["metrics"].update({"fuzzy_matching": True}))
+
+    with pytest.raises(config.ConfigError, match="must stay disabled"):
+        config.load_evaluation_config(path)
+
+
+def test_unsupported_p95_method_is_rejected(sandbox: Path) -> None:
+    path = sandbox / "configs" / "evaluation.yaml"
+    _patch_yaml(path, lambda data: data["metrics"].update({"p95_method": "linear"}))
+
+    with pytest.raises(config.ConfigError, match="must be one of"):
+        config.load_evaluation_config(path)
+
+
+def test_cost_per_document_may_be_null_or_a_number(sandbox: Path) -> None:
+    path = sandbox / "configs" / "evaluation.yaml"
+    assert config.load_evaluation_config(path).estimated_cost_per_document is None
+
+    _patch_yaml(
+        path, lambda data: data["metrics"].update({"estimated_cost_per_document": 0.02})
+    )
+    assert config.load_evaluation_config(path).estimated_cost_per_document == 0.02
+
+
+def test_normalization_rules_keep_declared_order(sandbox: Path) -> None:
+    loaded = config.load_evaluation_config(sandbox / "configs" / "evaluation.yaml")
+
+    assert [rule.name for rule in loaded.default_rules] == [
+        "strip",
+        "collapse_whitespace",
+    ]
+    assert [rule.name for rule in loaded.field_rules["total_amount"]] == [
+        "strip_currency_symbols",
+        "remove_group_separators",
+        "to_integer",
+    ]
+
+
+# --- Hashing ---------------------------------------------------------------
+
+
+def test_sha256_file_matches_hashlib(tmp_path: Path) -> None:
+    path = tmp_path / "sample.bin"
+    payload = b"synthetic test data"
+    path.write_bytes(payload)
+
+    assert config.sha256_file(path) == hashlib.sha256(payload).hexdigest()
+
+
+def test_prompt_file_has_no_carriage_returns() -> None:
+    """The prompt hash is byte based, so CRLF would make it OS dependent.
+
+    .gitattributes forces LF on checkout; this guards the committed bytes.
+    """
+    raw = (REPO_ROOT / "prompts" / "extraction-v1.txt").read_bytes()
+
+    assert b"\r" not in raw
+
+
+def test_committed_yaml_configs_have_no_carriage_returns() -> None:
+    """Config snapshots are hashed the same way as the prompt (SPEC.md 13)."""
+    offenders = [
+        path.name
+        for path in sorted((REPO_ROOT / "configs").glob("*.yaml"))
+        if b"\r" in path.read_bytes()
+    ]
+
+    assert offenders == []

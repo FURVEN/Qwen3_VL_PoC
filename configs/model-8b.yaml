@@ -1,0 +1,20 @@
+# Default model configuration (SPEC.md 7).
+# Phase 1 baseline: Qwen3-VL 8B Instruct, BF16, single CUDA GPU.
+model:
+  id: Qwen/Qwen3-VL-8B-Instruct
+  revision: main
+  device: cuda
+  dtype: bfloat16
+  device_map: auto
+  allow_cpu_offload: false
+  attn_implementation: sdpa
+  trust_remote_code: false
+  quantization: null
+
+image:
+  min_pixels: 65536
+  max_pixels: 4194304
+
+generation:
+  max_new_tokens: 1024
+  do_sample: false

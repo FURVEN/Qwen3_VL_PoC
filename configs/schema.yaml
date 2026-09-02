@@ -1,0 +1,26 @@
+# Fixed extraction schema for the current experiment (SPEC.md 9).
+#
+# The model must return a flat JSON object containing exactly these keys.
+# Every field accepts null; `required` marks the fields counted by
+# document_accuracy, not the parser's null policy.
+version: synthetic-invoice-v1
+document_type: synthetic_invoice
+fields:
+  invoice_no:
+    type: string
+    required: true
+  date:
+    type: string
+    required: true
+  supplier:
+    type: string
+    required: true
+  currency:
+    type: string
+    required: true
+  total_amount:
+    type: integer
+    required: true
+  reference_note:
+    type: string
+    required: false

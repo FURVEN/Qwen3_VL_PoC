@@ -1,0 +1,57 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# --- Virtual environments ---
+.venv/
+venv/
+env/
+
+# --- Synthetic dataset (SPEC.md 5: generated files are never committed) ---
+data/synthetic/*
+!data/synthetic/.gitkeep
+
+# --- Run artifacts (SPEC.md 13) ---
+artifacts/*
+!artifacts/.gitkeep
+
+# --- Runtime scratch, including the Gradio temp dir (SPEC.md 11) ---
+.runtime/
+
+# --- Model weights and Hugging Face cache (never committed) ---
+*.safetensors
+*.gguf
+*.pt
+*.pth
+*.ckpt
+hf_cache/
+.huggingface/
+
+# --- Secrets and credentials ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+.hf_token
+token.json
+
+# --- Local editor and tool settings ---
+.claude/settings.local.json
+.vscode/
+.idea/
+
+# --- OS noise ---
+Thumbs.db
+desktop.ini
+.DS_Store
