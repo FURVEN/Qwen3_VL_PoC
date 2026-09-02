@@ -1,28 +1,72 @@
 # Windows local development lockfile (SPEC.md 3, 6).
 #
-# Scope: CPU-only work that does not need model weights, which is every unit
-# test for Steps 1 to 4. Verified on Windows 11 with CPython 3.14.7 on
-# 2026-09-02 by installing this exact set and running `pytest -q`.
+# Scope: every CPU test in the suite, including the Gradio web UI handler tests
+# from Step 5. It never downloads model weights and never needs CUDA.
+# Verified on Windows 11 with CPython 3.14.7 on 2026-09-02 by installing this
+# exact set into a clean virtualenv and running `pytest -q`.
 #
-# Not included yet:
-# - gradio and its dependencies. It is needed first at Step 5 for the web UI
-#   handler tests; gradio 6.26.0 resolves cleanly on this interpreter, checked
-#   with `pip install --dry-run`. It is added here when Step 5 lands.
-# - torch, torchvision, transformers, accelerate. GPU-only, pinned separately in
-#   requirements-runpod.lock.txt from Step 3. Never mix the two files.
+# Not included: torch, torchvision, transformers and accelerate. Those are
+# GPU-only and are pinned separately in requirements-runpod.lock.txt from
+# Step 3. Never mix the two files.
 #
 # Install with:
 #   python -m venv .venv
 #   .venv\Scripts\python.exe -m pip install -r requirements-local.lock.txt
+#
+# Direct dependencies: pillow, PyYAML, pytest, gradio. Everything else is
+# transitive and pinned so the environment is reproducible.
 
-# Direct dependencies
-pillow==12.3.0
-PyYAML==6.0.3
-pytest==9.1.1
-
-# Transitive dependencies of pytest
+annotated-doc==0.0.5
+annotated-types==0.8.0
+anyio==4.14.2
+audioop-lts==0.2.2
+brotli==1.2.0
+certifi==2026.7.22
+click==8.5.0
 colorama==0.4.6
+fastapi==0.141.1
+filelock==3.32.5
+fsspec==2026.7.0
+gradio==6.26.0
+gradio_client==2.6.1
+groovy==0.1.2
+h11==0.16.0
+hf-gradio==0.4.1
+hf-xet==1.6.0
+httpcore==1.0.9
+httpx==0.28.1
+huggingface_hub==1.29.0
+idna==3.19
 iniconfig==2.3.0
+Jinja2==3.1.6
+markdown-it-py==4.2.0
+MarkupSafe==3.0.3
+mdurl==0.1.2
+numpy==2.5.2
+orjson==3.12.0
 packaging==26.3
+pandas==3.0.5
+pillow==12.3.0
 pluggy==1.6.0
+pydantic==2.13.5
+pydantic_core==2.46.5
+pydub==0.25.1
 Pygments==2.21.0
+pytest==9.1.1
+python-dateutil==2.9.0.post0
+python-multipart==0.0.32
+pytz==2026.3.post1
+PyYAML==6.0.3
+rich==15.0.0
+safehttpx==0.1.7
+semantic-version==2.10.0
+shellingham==1.5.4
+six==1.17.0
+starlette==1.6.0
+tomlkit==0.14.0
+tqdm==4.70.0
+typer==0.27.2
+typing-inspection==0.4.4
+typing_extensions==4.16.0
+tzdata==2026.3
+uvicorn==0.52.4

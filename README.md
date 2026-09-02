@@ -1,10 +1,12 @@
 # Qwen3-VL Document Extraction PoC
 
-Extracts fixed schema fields from document images with `Qwen/Qwen3-VL-8B-Instruct`
-and compares the result against synthetic ground truth. `SPEC.md` is the
-implementation specification and `CLAUDE.md` holds the working rules.
+Extracts a fixed set of fields from document images with
+`Qwen/Qwen3-VL-8B-Instruct` and scores the result against synthetic ground
+truth. `SPEC.md` is the implementation specification; `CLAUDE.md` holds the
+working rules. This README documents what exists and how to run it.
 
-Synthetic-data results say nothing about accuracy on real business documents.
+**Synthetic-data results say nothing about accuracy on real business
+documents.** No pass/fail verdict is produced anywhere in this project.
 
 ## Phase and step status
 
@@ -12,80 +14,320 @@ Phase 1 is the current scope: no tuning, upload a document, get structured JSON.
 Phase 2 (LoRA SFT) and Phase 3 (FastAPI backend with a separate frontend) are
 conditional follow-ups and are not started.
 
-| Step | Scope | Status |
-|---|---|---|
-| 1 | Project skeleton, configs, config loader | Done |
-| 2 | Synthetic dataset generator | Not started |
-| 3 | 8B model loading and single inference | Not started |
-| 4 | JSON parsing, schema validation, extraction service | Not started |
-| 5 | Web UI | Not started |
-| 6 | Batch baseline and artifacts | Not started |
-| 7 | Automatic evaluation | Not started |
-| 8 | 4B config compatibility | Not started |
-| 9 | Documentation | Not started |
+| Step | Scope | Code | Verified |
+|---|---|---|---|
+| 1 | Project skeleton, configs, config loader | Done | Local CPU tests |
+| 2 | Synthetic dataset generator, privacy scan | Done | Local CPU tests |
+| 3 | 8B model loading and single inference | Done | **Pending RunPod** |
+| 4 | JSON parsing, schema validation, extraction service | Done | Local CPU tests |
+| 5 | Web UI | Done | Local CPU tests; real model pending RunPod |
+| 6 | Batch baseline and artifacts | Done | Local CPU tests with an inference substitute |
+| 7 | Automatic evaluation | Done | Local CPU tests |
+| 8 | 4B config compatibility | Done | Local CPU tests |
+| 9 | Documentation | Done | — |
 
-Only `src/config.py` exists so far. The other modules listed in `SPEC.md` 14
-arrive with the step that needs them, so there are no empty stubs.
+Nothing has yet run against real model weights. Every number the pipeline can
+currently produce comes from a test substitute.
+
+## Layout
+
+```text
+configs/     model, input, schema, dataset, evaluation and web configs
+prompts/     the single prompt template; its filename is its version
+assets/      the rendering font and its licence
+src/         the implementation, one module per responsibility
+scripts/     the synthetic dataset generator entry point
+data/        generated dataset (git-ignored)
+artifacts/   run directories (git-ignored)
+tests/       CPU unit tests plus the GPU smoke test
+```
+
+| Module | Responsibility |
+|---|---|
+| `src/config.py` | Load and validate every YAML config, and cross-check them |
+| `src/manifest.py` | The manifest record contract: read, write, validate |
+| `src/privacy_scan.py` | Pattern scan that keeps stray personal data out |
+| `src/model_loader.py` | The only place a model or processor is loaded |
+| `src/inference.py` | Generate and measure; no parsing, no scoring |
+| `src/output_parser.py` | Raw response to candidate fields, then schema verdict |
+| `src/extraction.py` | The single extraction entry point and its response contract |
+| `src/baseline_runner.py` | Batch, ledgers, attempts, resume |
+| `src/run_artifacts.py` | Run directories, snapshots, hashes, metadata |
+| `src/evaluation.py` | Metrics, per-field CSV, error list, summary |
+| `src/web_app.py` | The Gradio adapter; the only module importing Gradio |
+| `src/cli.py` | Argument parsing and module composition |
+
+`src/manifest.py` is not in the `SPEC.md` 14 file list. It exists because the
+generator, the batch runner and evaluation all need the same record contract,
+and duplicating it three times was the worse option.
 
 ## Local setup
 
 Verified on Windows 11 with CPython 3.14.7. Python 3.11 or newer is required.
+The local environment is CPU only: it never downloads model weights.
 
 ```bash
 python -m venv .venv
+```
+
+```bash
 .venv/Scripts/python.exe -m pip install -r requirements-local.lock.txt
 ```
 
-Run the unit tests from the repository root:
+Run the tests from the repository root:
 
 ```bash
 .venv/Scripts/python.exe -m pytest -q
 ```
 
-The local environment is CPU only. It never downloads model weights. GPU smoke
-tests run on RunPod and are deselected by default through the `gpu` marker.
+GPU smoke tests are deselected by default through the `gpu` marker.
 
-## Where tests count as done
+## Where a test counts as done
 
 | Work | Environment that counts |
 |---|---|
 | CPU unit tests for steps that need no model | Local, `requirements-local.lock.txt` |
-| Model load, inference, peak VRAM, web UI against a real model | RunPod L40S 48GB, `requirements-runpod.lock.txt` |
+| Model load, inference, peak VRAM, UI against a real model | RunPod L40S 48GB, `requirements-runpod.lock.txt` |
 
 If the same CPU test disagrees between the two environments, neither result
-wins. The cause is resolved first and the step stays open until then.
+wins: the cause is resolved first, and the step stays open until then.
+
+## Generating the dataset
+
+```bash
+python scripts/generate_synthetic_dataset.py --config configs/dataset.yaml --count 20 --seed 20260826
+```
+
+`--count` and `--seed` override the config defaults, and the values actually
+used are recorded in every manifest record. The generator writes
+`data/synthetic/images/`, `data/synthetic/manifest.jsonl` and
+`data/synthetic/privacy_scan_report.json`.
+
+The same seed, config, font and Pillow version reproduce the same manifest and
+the same image bytes. Different operating systems or rendering library versions
+are not guaranteed to match byte for byte, which is why the font path, font hash
+and Pillow version are recorded in each record's `generation` block.
+
+Records that trip the privacy scan are excluded from the manifest and listed in
+the scan report by rule id and offset. The report never contains the matched
+text.
+
+## Running on RunPod
+
+The GPU pod is where model weights, inference and the real UI live.
+
+1. Sync the code with `git pull` or VS Code Remote SSH.
+2. Install the GPU stack. `requirements-runpod.lock.txt` does not exist yet; it
+   is produced in Step 3 from a successful install, because the CUDA-matched
+   torch build cannot be chosen from a Windows machine.
+
+```bash
+pip install -e ".[gpu,web,dev]"
+```
+
+```bash
+pip freeze --exclude-editable > requirements-runpod.lock.txt
+```
+
+3. Record `nvidia-smi`, the driver, CUDA and Python versions.
+4. Run the GPU smoke test:
+
+```bash
+pytest -q -m gpu -s
+```
+
+Model weights download from Hugging Face on first use into the standard cache,
+`~/.cache/huggingface/hub`, unless `HF_HOME` or `HF_HUB_CACHE` says otherwise.
+Point those at the pod's persistent volume so a restart does not re-download
+roughly 17.5 GB. Weights and cache are never committed.
+
+Only privacy-scanned synthetic data may be transferred to the pod.
+
+## Commands
+
+### Single image
+
+```bash
+python -m src.cli infer --config configs/model-8b.yaml --schema configs/schema.yaml --prompt prompts/extraction-v1.txt --input-config configs/input.yaml --image data/synthetic/images/SYN-000001.png
+```
+
+Prints one extraction response as JSON. Exit code 0 when the status is `ok`, 1
+otherwise, 2 for a configuration or model fault.
+
+### Batch baseline
+
+```bash
+python -m src.cli baseline --config configs/model-8b.yaml --schema configs/schema.yaml --prompt prompts/extraction-v1.txt --input-config configs/input.yaml --dataset-config configs/dataset.yaml --evaluation-config configs/evaluation.yaml --manifest data/synthetic/manifest.jsonl --split test
+```
+
+Resume an interrupted run:
+
+```bash
+python -m src.cli baseline --run-id RUN_ID --resume
+```
+
+Resume and retry the documents whose latest attempt failed:
+
+```bash
+python -m src.cli baseline --run-id RUN_ID --resume --retry-failed
+```
+
+Resume takes every config, the prompt, the manifest and the split from the run
+directory snapshots, so a config edited since the run started cannot leak in.
+It refuses to continue if any snapshot no longer hashes to what the metadata
+recorded, and it reuses the recorded `resolved_revision` rather than resolving a
+mutable revision again. If the dataset has moved, point at the images with
+`--image-root`; each file still has to match the hash in the manifest.
+
+### Evaluate
+
+```bash
+python -m src.cli evaluate --run-id RUN_ID
+```
+
+Reads only the run directory. Works after the source dataset or the repository
+configs have changed.
+
+### Web UI
+
+```bash
+python -m src.cli web --config configs/model-8b.yaml --schema configs/schema.yaml --prompt prompts/extraction-v1.txt --input-config configs/input.yaml --web-config configs/web.yaml
+```
+
+The UI has no authentication, so the config validator accepts only host
+`127.0.0.1`, `share: false` and event concurrency 1. Reach a pod-hosted UI by
+forwarding the port from your own machine:
+
+```bash
+ssh -L 7860:127.0.0.1:7860 RUNPOD_SSH_TARGET
+```
+
+Then open `http://127.0.0.1:7860`. Never expose the port publicly.
+
+Uploads and results are never written to `data/`, `artifacts/` or any history.
+Gradio does stage uploads on disk before a handler sees them, so they are
+confined to `.runtime/gradio-temp` with a retention policy rather than claimed
+to never touch the disk. Log lines carry a request id, an extension, a byte
+count, a duration and a status, and never the filename, the image or the
+extraction.
+
+### Comparing 4B
+
+Swap one argument; everything else stays identical:
+
+```bash
+python -m src.cli baseline --config configs/model-4b.yaml --schema configs/schema.yaml --prompt prompts/extraction-v1.txt --input-config configs/input.yaml --dataset-config configs/dataset.yaml --evaluation-config configs/evaluation.yaml --manifest data/synthetic/manifest.jsonl --split test
+```
+
+The two model configs differ only by `model.id`. A comparison run snapshots the
+same manifest, schema and prompt, so the metrics tables line up.
+
+## The extraction response contract
+
+`extraction.extract_document()` is the only extraction entry point. The CLI, the
+web UI and the batch runner call it; a Phase 3 FastAPI endpoint will call the
+same function and return the same body. Its arguments are plain Python values —
+`image_bytes`, `filename` and already-loaded config objects — so no framework
+object ever reaches it.
+
+Per-document failures come back as data, never as exceptions:
+
+| `status` | `raw_response` | `parsing_success` | `schema_validation_success` | `candidate_fields` | `prediction` |
+|---|---|---|---|---|---|
+| `ok` | string | `true` | `true` | object | object |
+| `parse_failed` | string | `false` | `null` | `null` | `null` |
+| `schema_validation_failed` | string | `true` | `false` | object | `null` |
+| `input_error` | `null` | `null` | `null` | `null` | `null` |
+| `inference_error` | `null` | `null` | `null` | `null` | `null` |
+
+`candidate_fields` is the model's JSON object, unmodified. The parser never
+coerces a type, invents a missing key or drops an unexpected one, so a schema
+failure can still be analysed and still earns field-level credit at evaluation.
+
+Callers that fail before the service function can run — a manifest path that
+does not exist, a hash mismatch, an empty upload — must use
+`extraction.input_error_response()` rather than assembling a response
+themselves, so the contract keeps exactly one implementation.
+
+## Run artifacts
+
+Every batch run creates `artifacts/<run_id>/`:
+
+| File | Contents |
+|---|---|
+| `manifest.jsonl` | The manifest records for the selected split only |
+| `model_config.yaml`, `input.yaml`, `schema.yaml`, `prompt.txt`, `dataset.yaml`, `evaluation.yaml` | Byte copies of what the run used |
+| `environment.lock.txt` | The lockfile that described the machine |
+| `run_metadata.json` | Model identity, snapshot hashes, environment, counts, timings |
+| `predictions.jsonl` | One record per attempt: status, candidate, validation, prediction, runtime |
+| `raw_responses.jsonl` | Raw model output, kept apart from the parsed result |
+| `errors.jsonl` | One line per failed attempt, written by the runner |
+| `metrics.json` | Every metric with its numerator and denominator |
+| `field_metrics.csv` | Per-field exact match, missing and hallucination |
+| `evaluation_errors.jsonl` | Every field mismatch, original and normalized |
+| `summary.md` | The same numbers as a readable report |
+
+`evaluation_errors.jsonl` is not in the `SPEC.md` 13 directory listing, but
+`SPEC.md` 12 requires evaluation to preserve original values, so it is written
+alongside the runner's `errors.jsonl`.
+
+## How the metrics are defined
+
+The choices that are not obvious:
+
+- **Field metrics score `candidate_fields`, not `prediction`.** A document whose
+  JSON broke the schema still gets credit for the values it read correctly. A
+  model that answers `"KRW 120,000"` where the truth is `120000` fails schema
+  validation on the type but matches the field after normalization.
+- **`document_accuracy` requires `schema_validation_success`.** A document is
+  only correct when its structure is correct too, so the document above is not
+  accurate even though every value matched.
+- **Pipeline failures** (`input_error`, `inference_error`, `parse_failed`) count
+  every field as a miss and the document as inaccurate.
+- **Schema-external keys are counted apart** from hallucination, so an invented
+  `vat` key never enters the hallucination denominator.
+- **Every rate carries its counts**, and is `null` rather than `0` when the
+  denominator is zero.
+- **p95 is nearest-rank**: the ceil(0.95·N)-th smallest latency.
+- **`documents_per_minute`** counts only the documents inferred in that
+  invocation, so a resumed run does not report inflated throughput.
+
+Normalization runs identically over the ground truth and the candidate, and only
+the rules named in `configs/evaluation.yaml` are applied. No fuzzy matching.
 
 ## Configuration
 
 | File | Purpose |
 |---|---|
 | `configs/model-8b.yaml` | Default model, dtype, device map, generation settings |
-| `configs/model-4b.yaml` | Optional comparison model, identical except `model.id` |
-| `configs/input.yaml` | Single source of truth for upload and file validation |
-| `configs/schema.yaml` | Fixed extraction schema and its version |
-| `configs/dataset.yaml` | Synthetic generator, split ratios, privacy scan settings |
+| `configs/model-4b.yaml` | Comparison model, identical except `model.id` |
+| `configs/input.yaml` | Single source of truth for file validation |
+| `configs/schema.yaml` | The fixed extraction schema and its version |
+| `configs/dataset.yaml` | Generator, split ratios, privacy scan settings |
 | `configs/evaluation.yaml` | Normalization rules and metric options |
-| `configs/web.yaml` | Phase 1 web UI binding and display options |
-| `prompts/extraction-v1.txt` | The only prompt template; version is the file stem |
+| `configs/web.yaml` | UI binding, display options, temp directory policy |
 
-`src/config.py` loads and validates these. Required keys are strict about type
-and range. Unknown top-level sections and unknown keys inside a known section
-are accepted so Phase 2 can add settings without breaking Phase 1 loaders; they
-are reported through `AppConfig.unknown_keys` rather than ignored silently.
+Required keys are validated strictly. Unknown top-level sections and unknown
+keys inside a known section are accepted, so Phase 2 can add settings without
+breaking Phase 1 loaders; they are reported through `AppConfig.unknown_keys`
+rather than ignored silently.
 
-Cross-file checks that run today:
+Cross-file checks that run before anything else:
 
 - The inference pixel cap cannot exceed the decode-guard pixel cap.
 - The dataset `document_type` must equal the schema `document_type`, and the
-  dataset must point at the same schema file the run loaded.
-- Every normalized field must exist in the schema, and `to_integer` may only be
+  schema the dataset names must be the same schema the run loaded, compared by
+  version, document type and field set rather than by path.
+- Generated date formats must be parseable by a `date_to_iso` rule, otherwise
+  every non-ISO date would score as a mismatch.
+- Normalized fields must exist in the schema, and `to_integer` may only be
   applied to an integer field.
-- The web UI accepts only host `127.0.0.1`, `share: false` and event
-  concurrency 1, because it has no authentication.
+- The web UI accepts only `127.0.0.1`, `share: false` and concurrency 1.
 - `quantization` must be null, because quantization is not implemented.
 
-Relative paths inside a config resolve against the current working directory,
-so run every command from the repository root.
+Relative paths inside a config resolve against the working directory first, then
+the config's own directory, so a copied config tree still validates. Run every
+command from the repository root.
 
 ## Dependencies
 
@@ -94,47 +336,65 @@ Ranges live in `pyproject.toml`; exact versions live in the lockfiles.
 | Package | Why |
 |---|---|
 | PyYAML | Every config and the schema are YAML |
-| Pillow | Image decode plus format, dimension and pixel checks; synthetic rendering |
-| pytest | Unit tests and the GPU smoke marker |
+| Pillow | Image decode and validation; synthetic document rendering |
+| pytest | Unit tests and the GPU marker |
+| gradio | The Phase 1 web UI, confined to `src/web_app.py` |
 | transformers, torch, torchvision, accelerate | GPU inference, RunPod only |
-| gradio | Phase 1 web UI, confined to `src/web_app.py` |
 
-Version checks on 2026-09-02 against PyPI: `transformers` 5.16.1 and `gradio`
-6.26.0 both exist and are not yanked. Qwen3-VL needs `transformers` 4.57 or
-newer. The 5.16.1 pin is provisional until the RunPod smoke test in Step 3
-confirms it against the CUDA build of PyTorch.
+Checked against PyPI on 2026-09-02: `transformers` 5.16.1 and `gradio` 6.26.0
+both exist and are not yanked. Qwen3-VL needs `transformers` 4.57 or newer. The
+5.16.1 pin is provisional until the RunPod smoke test confirms it against the
+CUDA build of PyTorch.
+
+`assets/fonts/DejaVuSans.ttf` comes from the DejaVu fonts 2.37 release; the
+licence is stored beside it.
 
 ## Privacy
 
 Only fully synthetic data is used. Real customer, employee or supplier
-documents must not enter this repository or RunPod, including masked copies.
-`data/synthetic/` and `artifacts/` are never committed. The full rules are in
-`SPEC.md` 4 and `CLAUDE.md`.
+documents must not enter this repository, the web UI or RunPod, including
+masked or pseudonymised copies. `data/synthetic/` and `artifacts/` are never
+committed. The authoritative rules are in `SPEC.md` 4 and `CLAUDE.md`.
 
 ## Known limitations
 
-- Nothing has run against a real model yet. There is no evidence about
-  extraction quality, latency or VRAM.
-- `requirements-runpod.lock.txt` does not exist yet. It is produced in Step 3
-  from a successful RunPod install, because the exact CUDA-matched torch build
-  cannot be chosen from a Windows machine.
-- The local lockfile omits gradio until Step 5 needs it.
-- `assets/fonts/` is empty. `configs/dataset.yaml` points at
-  `assets/fonts/DejaVuSans.ttf`, which Step 2 adds together with its license.
-  Font existence is therefore checked by the generator in Step 2, not by the
-  config loader today.
+- **Nothing has run against real weights.** There is no evidence yet about
+  extraction quality, latency or VRAM. Every metric the pipeline can produce
+  today comes from a test substitute.
+- `requirements-runpod.lock.txt` does not exist yet; Step 3 produces it.
 - DejaVu Sans has no Hangul glyphs. The current schema and labels are ASCII, so
-  this does not bite yet. Korean text would need Noto Sans CJK KR added to
-  `assets/fonts/`.
+  this does not bite. Korean text would need Noto Sans CJK KR added to
+  `assets/fonts/` and selected through `generator.font.path`; the generator
+  refuses to render a character the font does not cover.
+- Generated invoice totals stay below ten digits. A larger range would start
+  tripping the `account_candidate` privacy rule, which treats any 10-to-16-digit
+  run as a possible account number.
+- The privacy scan is a mistake-catcher, not a legal anonymity test.
+- Batch inference is sequential and single-process by design.
+- PDFs and multi-page documents are out of scope.
 
 ## Open questions
 
-- `configs/web.yaml` exposes `analytics_enabled`. It is set to false and is
-  validated as a boolean, but unlike host and share it is not forced, because
-  `SPEC.md` 11 does not list it as a fixed value. Confirm whether it should be
-  forced to false.
-- The set of accepted normalization rule names is fixed in `src/config.py` from
-  `SPEC.md` 12. Adding a rule means adding code, so the list is deliberately not
-  configurable. Confirm this reading.
-- Whether a 4B comparison run is actually wanted, or whether config
-  compatibility alone is enough.
+- `configs/web.yaml` exposes `analytics_enabled`. It is false and validated as a
+  boolean, but unlike host and share it is not forced, because `SPEC.md` 11 does
+  not list it as a fixed value. Should it be forced?
+- The accepted normalization rule names are fixed in `src/config.py` from
+  `SPEC.md` 12, because adding a rule means adding code. Confirm that reading.
+- Is a real 4B comparison run wanted, or is config compatibility enough?
+- `src/manifest.py` and `evaluation_errors.jsonl` are additions to the
+  `SPEC.md` structure. Confirm or reject them.
+
+## Phase 2 and 3 extension points
+
+Phase 1 was written so these do not require reshaping existing code. The full
+list is `SPEC.md` 2.4 and 22.
+
+| Phase | Change | What Phase 1 already guarantees |
+|---|---|---|
+| 2 | Adapter loading | Every model load goes through `model_loader`; nothing else touches Transformers |
+| 2 | Training data conversion | The manifest record contract is stable and additive only |
+| 2 | Base vs adapter comparison | Evaluation reads run artifacts only, so both runs score identically |
+| 3 | FastAPI backend | The extraction order lives only in `extract_document`; the response is already the HTTP body |
+| 3 | HTTP error mapping | Failures are already `status` and `error` data, not exceptions |
+| 3 | Separate frontend | The response already carries model, prompt and schema identity |
+| 3 | Removing the UI | Gradio is imported by `src/web_app.py` alone; a test enforces this |

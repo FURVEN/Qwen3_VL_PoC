@@ -11,6 +11,14 @@ generator:
   document_type: synthetic_invoice
   template_id: invoice-v1
   schema_path: configs/schema.yaml
+  # Value vocabularies. Everything rendered is a test-only identifier that
+  # cannot be confused with a real person, company or account.
+  currencies: [KRW, USD, EUR, JPY]
+  # Must be a subset of the date_to_iso input_formats in configs/evaluation.yaml,
+  # otherwise generated dates could not be normalized back to ISO at evaluation.
+  date_formats: ["%Y-%m-%d", "%Y/%m/%d", "%d-%m-%Y"]
+  date_range: ["2026-01-01", "2026-12-31"]
+  amount_range: [1000, 9999999]
   font:
     path: assets/fonts/DejaVuSans.ttf
     min_size: 18

@@ -447,9 +447,10 @@ def test_dataset_document_type_must_match_schema(sandbox: Path) -> None:
         _load_all(sandbox)
 
 
-def test_dataset_schema_path_must_match_loaded_schema(sandbox: Path) -> None:
+def test_dataset_pointing_at_a_different_schema_is_rejected(sandbox: Path) -> None:
     other = sandbox / "configs" / "schema-other.yaml"
     shutil.copy(sandbox / "configs" / "schema.yaml", other)
+    _patch_yaml(other, lambda data: data["fields"].pop("reference_note"))
     _patch_yaml(
         sandbox / "configs" / "dataset.yaml",
         lambda data: data["generator"].update(
@@ -458,6 +459,28 @@ def test_dataset_schema_path_must_match_loaded_schema(sandbox: Path) -> None:
     )
 
     with pytest.raises(config.ConfigError, match="must use one schema"):
+        _load_all(sandbox)
+
+
+def test_an_identical_schema_at_another_path_is_accepted(sandbox: Path) -> None:
+    """A copied config tree must still validate (run snapshots, fixtures)."""
+    other = sandbox / "configs" / "schema-copy.yaml"
+    shutil.copy(sandbox / "configs" / "schema.yaml", other)
+    _patch_yaml(
+        sandbox / "configs" / "dataset.yaml",
+        lambda data: data["generator"].update({"schema_path": "configs/schema-copy.yaml"}),
+    )
+
+    assert _load_all(sandbox).dataset is not None
+
+
+def test_a_schema_path_pointing_nowhere_is_rejected(sandbox: Path) -> None:
+    _patch_yaml(
+        sandbox / "configs" / "dataset.yaml",
+        lambda data: data["generator"].update({"schema_path": "configs/absent.yaml"}),
+    )
+
+    with pytest.raises(config.ConfigError, match="does not point at a file"):
         _load_all(sandbox)
 
 

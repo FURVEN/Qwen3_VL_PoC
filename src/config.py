@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass, replace
+from datetime import date
 from pathlib import Path
 from typing import Any, Final, Mapping, Sequence
 
@@ -52,6 +53,7 @@ __all__ = [
     "EvaluationConfig",
     "WebConfig",
     "AppConfig",
+    "find_placeholders",
     "sha256_file",
     "load_model_config",
     "load_input_config",
@@ -243,6 +245,10 @@ class GeneratorSettings:
     document_type: str
     template_id: str
     schema_path: str
+    currencies: tuple[str, ...]
+    date_formats: tuple[str, ...]
+    date_range: tuple[str, str]
+    amount_range: tuple[int, int]
     font: FontSettings
     watermark: WatermarkSettings
     variations: VariationRanges
@@ -323,6 +329,11 @@ class AppConfig:
 
 
 # --- File helpers ----------------------------------------------------------
+
+
+def find_placeholders(text: str) -> list[str]:
+    """Every ``{{NAME}}`` placeholder in a template, in order of appearance."""
+    return _PLACEHOLDER_PATTERN.findall(text)
 
 
 def sha256_file(path: Path) -> str:
@@ -575,9 +586,29 @@ class _Reader:
         if value is None:
             return None
         if not isinstance(value, list) or len(value) != 2:
-            self._fail(key, "must be a list of exactly two numbers [low, high]")
+            self._fail(key, "must be a list of exactly two entries [low, high]")
             return None
         return value
+
+    def date_range(self, key: str) -> tuple[str, str] | None:
+        """An ordered [start, end] pair of ISO-8601 calendar dates."""
+        pair = self._pair(key)
+        if pair is None:
+            return None
+        parsed: list[date] = []
+        for item in pair:
+            if not isinstance(item, str):
+                self._fail(key, f"entries must be YYYY-MM-DD strings, got {item!r}")
+                return None
+            try:
+                parsed.append(date.fromisoformat(item))
+            except ValueError:
+                self._fail(key, f"entries must be YYYY-MM-DD dates, got {item!r}")
+                return None
+        if parsed[0] > parsed[1]:
+            self._fail(key, f"must be ordered [start, end], got {pair}")
+            return None
+        return (pair[0], pair[1])
 
     def raw_mapping(self, key: str) -> dict[str, Any] | None:
         value = self._get(key, required=True)
@@ -890,6 +921,10 @@ def _read_generator(
     document_type = reader.string("document_type")
     template_id = reader.string("template_id")
     schema_path = reader.string("schema_path")
+    currencies = reader.string_list("currencies")
+    date_formats = reader.string_list("date_formats", unique=True)
+    date_range = reader.date_range("date_range")
+    amount_range = reader.integer_range("amount_range", minimum=0)
 
     font_reader = reader.mapping("font")
     font: FontSettings | None = None
@@ -926,6 +961,10 @@ def _read_generator(
         document_type,
         template_id,
         schema_path,
+        currencies,
+        date_formats,
+        date_range,
+        amount_range,
     ):
         return None
     if font is None or watermark is None or variations is None:
@@ -938,6 +977,10 @@ def _read_generator(
         document_type=document_type,  # type: ignore[arg-type]
         template_id=template_id,  # type: ignore[arg-type]
         schema_path=schema_path,  # type: ignore[arg-type]
+        currencies=currencies,  # type: ignore[arg-type]
+        date_formats=date_formats,  # type: ignore[arg-type]
+        date_range=date_range,  # type: ignore[arg-type]
+        amount_range=amount_range,  # type: ignore[arg-type]
         font=font,
         watermark=watermark,
         variations=variations,
@@ -1221,23 +1264,65 @@ def _check_image_against_input(
         )
 
 
+def _resolve_referenced_path(reference: str, referrer: Path) -> Path | None:
+    """Find a path named inside a config file.
+
+    Tried in order: as given, relative to the working directory, relative to the
+    config's own directory, and relative to its parent. The last two let a whole
+    config tree be copied elsewhere - a run directory snapshot, a test fixture -
+    without every internal reference breaking.
+    """
+    candidate = Path(reference)
+    if candidate.is_absolute():
+        return candidate if candidate.is_file() else None
+    anchors = (Path.cwd(), referrer.parent, referrer.parent.parent)
+    for anchor in anchors:
+        resolved = anchor / candidate
+        if resolved.is_file():
+            return resolved
+    return None
+
+
 def _check_dataset_against_schema(
     dataset: DatasetConfig, schema: SchemaConfig, errors: list[str]
 ) -> None:
+    """The dataset and the run must describe the same document.
+
+    Identity is compared by version, document type and field set rather than by
+    filesystem path, so a copied or snapshotted config tree still validates
+    while a genuinely different schema still fails.
+    """
     if dataset.generator.document_type != schema.document_type:
         errors.append(
             f"{dataset.path}: 'generator.document_type' "
             f"({dataset.generator.document_type!r}) does not match "
             f"{schema.path} 'document_type' ({schema.document_type!r})"
         )
-    declared = Path(dataset.generator.schema_path)
-    if not declared.is_absolute():
-        declared = Path.cwd() / declared
-    if declared.resolve() != schema.path.resolve():
+
+    referenced = _resolve_referenced_path(dataset.generator.schema_path, dataset.path)
+    if referenced is None:
         errors.append(
-            f"{dataset.path}: 'generator.schema_path' resolves to {declared} but "
-            f"the loaded schema is {schema.path}; the dataset and the run must "
-            "use one schema"
+            f"{dataset.path}: 'generator.schema_path' "
+            f"({dataset.generator.schema_path!r}) does not point at a file"
+        )
+        return
+    if referenced.resolve() == schema.path.resolve():
+        return
+
+    try:
+        other = load_schema_config(referenced)
+    except ConfigError as exc:
+        errors.append(f"{dataset.path}: 'generator.schema_path' cannot be loaded: {exc}")
+        return
+    if (
+        other.version != schema.version
+        or other.document_type != schema.document_type
+        or other.field_names != schema.field_names
+    ):
+        errors.append(
+            f"{dataset.path}: 'generator.schema_path' points at {referenced}, which "
+            f"describes a different schema than {schema.path}; the dataset and the "
+            "run must use one schema"
         )
 
 
@@ -1259,6 +1344,32 @@ def _check_evaluation_against_schema(
                     f"{rule.name!r} but {schema.path} declares that field as "
                     f"{field.type!r}"
                 )
+
+
+def _check_dataset_against_evaluation(
+    dataset: DatasetConfig, evaluation: EvaluationConfig, errors: list[str]
+) -> None:
+    """Generated date formats must be parseable by the evaluation rules.
+
+    Otherwise date_to_iso would fall back to keep_original and every generated
+    date in a non-ISO format would score as a mismatch.
+    """
+    accepted: set[str] = set()
+    for rules in evaluation.field_rules.values():
+        for rule in rules:
+            if rule.name == "date_to_iso" and rule.input_formats:
+                accepted.update(rule.input_formats)
+    for rule in evaluation.default_rules:
+        if rule.name == "date_to_iso" and rule.input_formats:
+            accepted.update(rule.input_formats)
+    if not accepted:
+        return
+    missing = [fmt for fmt in dataset.generator.date_formats if fmt not in accepted]
+    if missing:
+        errors.append(
+            f"{dataset.path}: 'generator.date_formats' entries {missing} are not "
+            f"accepted by any date_to_iso rule in {evaluation.path}"
+        )
 
 
 def load_all(
@@ -1299,6 +1410,8 @@ def load_all(
         _check_dataset_against_schema(dataset, schema, errors)
     if evaluation is not None:
         _check_evaluation_against_schema(evaluation, schema, errors)
+    if dataset is not None and evaluation is not None:
+        _check_dataset_against_evaluation(dataset, evaluation, errors)
     _raise_if_errors(errors)
 
     unknown: list[str] = []
