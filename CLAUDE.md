@@ -15,7 +15,7 @@ Phase 1 목표는 다음 범위에 한정한다.
 - 완전 합성 문서 데이터 생성
 - Qwen3-VL 8B Baseline inference
 - 동일 코드에서 Config 교체만으로 4B 실행 가능
-- 고정 Schema 기반 JSON 추출
+- 요청 시 지정하는 Field Specification 기반 JSON 추출
 - 단일 추출 서비스 함수와 고정 Extraction Response Contract
 - 문서 이미지 업로드 → 추출 결과 출력 Web UI
 - Ground Truth 자동 비교
@@ -41,8 +41,9 @@ Phase 1 목표는 다음 범위에 한정한다.
 - Privacy Pattern Scan
 - Qwen3-VL Model Loader
 - Single Image Inference
+- PDF 입력. 페이지별 추출 후 문서 단위 병합
 - Extraction Service (`extraction.py`): 이미지 1장 → Extraction Response. CLI, Web UI, Batch가 공통 사용
-- Web UI (Gradio): 단일 이미지 업로드 → Extraction Response 화면 출력
+- Web UI (Gradio): 추출할 필드 목록과 추가 지시 입력 + 문서 업로드 → Extraction Response 화면 출력
 - Manifest 기반 Batch Baseline
 - JSON Parser
 - Automatic Evaluation
@@ -53,11 +54,10 @@ Phase 1 목표는 다음 범위에 한정한다.
 
 - REST API, FastAPI, 분리된 Frontend (Phase 3)
 - RPA·Backend 연계
-- 튜닝 UI, Prompt 편집 UI, 결과 수정 UI
+- 튜닝 UI, Prompt Template 편집 UI, 결과 수정 UI
 - Web UI 인증·권한, 사용자 관리, 결과 이력 저장
 - Database
 - Queue 또는 Worker
-- PDF 다중 페이지 처리
 - LoRA, QLoRA, SFT 또는 Training (Phase 2)
 - Adapter 로드 및 Base/Adapter 모델 선택 UI (Phase 2)
 - vLLM/SGLang Serving
@@ -101,6 +101,8 @@ Phase 3 대비:
 - `parsing_success`는 JSON 문법 성공, `schema_validation_success`는 Key/Type 검증 성공만 의미한다. 둘을 합치지 않는다.
 - Schema Validation 실패 시 수정하지 않은 `candidate_fields`와 Validation 상세를 유지하고 `prediction`은 `null`로 둔다.
 - 확장자·Byte 크기·실제 이미지 형식·Dimension·Decode Pixel 검증은 `configs/input.yaml`과 `extraction.py`의 공용 함수로 구현하고 `extract_document()`가 내부에서 항상 호출한다. CLI, Web UI, Batch Runner는 이 함수를 별도로 호출하거나 재구현하지 않는다.
+- 무엇을 추출할지는 `FieldSpec` 하나로 표현한다. 저장된 파일에서 오든 요청 입력에서 오든 이후 경로는 동일하다. 요청 입력으로 만든 명세도 저장된 것과 같은 Key/Type 검증을 받는다.
+- Prompt는 Field Specification에서 렌더링한다. 필드 목록을 Prompt 파일에 직접 적지 않는다.
 - 서비스 함수 호출 전 입력 실패(파일 없음, 업로드 없음, Hash 불일치)는 호출부가 Response를 조립하지 않고 `extraction.input_error_response()`를 사용한다.
 - Field 단위 Metric은 `candidate_fields` 기준, `document_accuracy`는 `schema_validation_success=true`를 전제로 계산한다. 상세는 `SPEC.md` `12.`를 따른다.
 - `web_app.py`는 입력 변환과 화면 배치만 하는 얇은 Adapter다. Gradio import는 이 파일에만 존재한다.
@@ -118,8 +120,8 @@ Phase 2 대비:
 
 ## Data and Privacy Rules
 
-- 실제 고객·임직원·거래처 문서를 사용하지 않는다.
-- 현재 PoC에는 완전 합성 데이터만 사용한다.
+- Dataset, Manifest, Batch Run, Artifact, Git에는 실제 고객·임직원·거래처 문서를 넣지 않는다. 완전 합성 데이터만 사용한다.
+- Web UI 단건 업로드만 실제 업무 문서를 허용한다. 이것이 유일한 예외다.
 - 실제 개인정보나 가명정보를 Sample로 복사하지 않는다.
 - 실제 이름, 전화번호, 이메일, 주소, 계좌번호, 주민등록번호를 만들지 않는다.
 - Synthetic Record와 Ground Truth는 동일한 Generator에서 생성한다.
@@ -129,7 +131,9 @@ Phase 2 대비:
 - 개인정보 패턴 검사에 실패한 데이터는 Dataset에서 제외한다.
 - `data/synthetic/`와 `artifacts/`는 Git에 commit하지 않는다.
 - Secret, Token, SSH Key, 환경변수 전체 값을 로그에 남기지 않는다.
-- RunPod에는 개인정보 검사를 통과한 합성 데이터만 전송한다.
+- RunPod에 Dataset으로 전송하는 것은 개인정보 검사를 통과한 합성 데이터뿐이다. Web UI 업로드는 별개 경로다.
+- 업로드 문서를 합성 Dataset이나 Ground Truth로 복사하지 않는다.
+- 업로드는 모델이 도는 기계로 전송된다. 로컬 GPU가 없으면 그 기계는 RunPod이므로 외부 반출이 허용된 문서만 올린다.
 - Web UI 업로드와 결과를 `data/`, `artifacts/` 또는 결과 이력에 영구 저장하지 않는다. Gradio Temp/Cache는 전용 `.runtime/` 경로에 격리하고 정리 정책을 적용한다.
 - Web 로그에 Image Binary, 추출 결과, 원본 파일명을 남기지 않는다. `request_id`, 확장자, Byte 크기, 처리시간, 성공 여부만 허용한다.
 - Web UI Config는 `127.0.0.1`, `share=false`, Event 동시성 1만 허용하고 SSH Port Forwarding으로 접근한다. Public Port로 노출하지 않는다.
@@ -139,10 +143,10 @@ Phase 2 대비:
 책임을 다음과 같이 분리한다.
 
 - `cli.py`: CLI 명령과 책임 모듈 조합
-- `config.py`: Config 로드와 검증
+- `config.py`: Config 로드와 검증, Field Specification 파싱
 - `model_loader.py`: Model과 Processor 로드
 - `inference.py`: Model inference와 Runtime 측정
-- `output_parser.py`: JSON 추출과 Schema 검증을 분리해 Candidate/Validation 결과 반환
+- `output_parser.py`: JSON 추출과 Field Specification 검증을 분리해 Candidate/Validation 결과 반환
 - `extraction.py`: 입력 검증, Prompt → Inference → Parsing 조립, Extraction Response 반환. 유일한 추출 진입점
 - `baseline_runner.py`: Manifest 반복 실행과 Resume
 - `evaluation.py`: Ground Truth 비교와 Metrics 계산

@@ -27,8 +27,11 @@ VALID_FIELDS = {
 
 
 @pytest.fixture(scope="module")
-def schema() -> config.SchemaConfig:
-    return config.load_schema_config(REPO_ROOT / "configs" / "schema.yaml")
+def field_spec() -> config.FieldSpec:
+    """The saved schema in its runtime form: the same shape the UI builds."""
+    return config.load_schema_config(
+        REPO_ROOT / "configs" / "schema.yaml"
+    ).to_field_spec()
 
 
 # --- Parsing ---------------------------------------------------------------
@@ -126,8 +129,8 @@ def test_nested_objects_are_preserved_verbatim() -> None:
 # --- Schema validation -----------------------------------------------------
 
 
-def test_a_matching_candidate_validates(schema: config.SchemaConfig) -> None:
-    result = output_parser.validate_candidate(VALID_FIELDS, schema)
+def test_a_matching_candidate_validates(field_spec: config.FieldSpec) -> None:
+    result = output_parser.validate_candidate(VALID_FIELDS, field_spec)
 
     assert result.success is True
     assert result.as_dict() == {
@@ -137,28 +140,28 @@ def test_a_matching_candidate_validates(schema: config.SchemaConfig) -> None:
     }
 
 
-def test_a_missing_key_is_reported(schema: config.SchemaConfig) -> None:
+def test_a_missing_key_is_reported(field_spec: config.FieldSpec) -> None:
     candidate = {key: value for key, value in VALID_FIELDS.items() if key != "currency"}
 
-    result = output_parser.validate_candidate(candidate, schema)
+    result = output_parser.validate_candidate(candidate, field_spec)
 
     assert result.success is False
     assert result.missing_fields == ("currency",)
 
 
-def test_an_extra_key_is_reported_not_dropped(schema: config.SchemaConfig) -> None:
+def test_an_extra_key_is_reported_not_dropped(field_spec: config.FieldSpec) -> None:
     candidate = VALID_FIELDS | {"tax_amount": 100}
 
-    result = output_parser.validate_candidate(candidate, schema)
+    result = output_parser.validate_candidate(candidate, field_spec)
 
     assert result.success is False
     assert result.unexpected_fields == ("tax_amount",)
 
 
-def test_a_wrong_type_is_reported_not_coerced(schema: config.SchemaConfig) -> None:
+def test_a_wrong_type_is_reported_not_coerced(field_spec: config.FieldSpec) -> None:
     candidate = VALID_FIELDS | {"total_amount": "120000"}
 
-    result = output_parser.validate_candidate(candidate, schema)
+    result = output_parser.validate_candidate(candidate, field_spec)
 
     assert result.success is False
     assert result.type_errors[0].field == "total_amount"
@@ -166,31 +169,31 @@ def test_a_wrong_type_is_reported_not_coerced(schema: config.SchemaConfig) -> No
     assert result.type_errors[0].actual == "str"
 
 
-def test_a_boolean_is_not_an_integer(schema: config.SchemaConfig) -> None:
+def test_a_boolean_is_not_an_integer(field_spec: config.FieldSpec) -> None:
     candidate = VALID_FIELDS | {"total_amount": True}
 
-    result = output_parser.validate_candidate(candidate, schema)
+    result = output_parser.validate_candidate(candidate, field_spec)
 
     assert result.type_errors[0].actual == "boolean"
 
 
-def test_null_is_valid_for_a_required_field(schema: config.SchemaConfig) -> None:
+def test_null_is_valid_for_a_required_field(field_spec: config.FieldSpec) -> None:
     """`required` drives document accuracy, not the parser's null policy."""
     candidate = VALID_FIELDS | {"invoice_no": None}
 
-    assert output_parser.validate_candidate(candidate, schema).success is True
+    assert output_parser.validate_candidate(candidate, field_spec).success is True
 
 
-def test_validation_does_not_modify_the_candidate(schema: config.SchemaConfig) -> None:
+def test_validation_does_not_modify_the_candidate(field_spec: config.FieldSpec) -> None:
     candidate = VALID_FIELDS | {"tax_amount": 100, "total_amount": "120000"}
     snapshot = dict(candidate)
 
-    output_parser.validate_candidate(candidate, schema)
+    output_parser.validate_candidate(candidate, field_spec)
 
     assert candidate == snapshot
 
 
-def test_every_problem_is_reported_at_once(schema: config.SchemaConfig) -> None:
+def test_every_problem_is_reported_at_once(field_spec: config.FieldSpec) -> None:
     candidate = {
         "invoice_no": "TEST-2026-0001",
         "date": "2026-08-26",
@@ -199,7 +202,7 @@ def test_every_problem_is_reported_at_once(schema: config.SchemaConfig) -> None:
         "tax_amount": 10,
     }
 
-    result = output_parser.validate_candidate(candidate, schema)
+    result = output_parser.validate_candidate(candidate, field_spec)
 
     assert result.missing_fields == ("currency", "reference_note")
     assert result.unexpected_fields == ("tax_amount",)

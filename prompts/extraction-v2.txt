@@ -1,0 +1,11 @@
+Extract the requested fields from the document image.
+
+Fields and their expected types:
+{{SCHEMA_FIELDS_JSON}}
+
+Rules:
+- Return every field key exactly once in a flat JSON object.
+- Use null when a value is absent or unreadable. Never invent one.
+- Do not add fields that are not listed.
+- Return only the JSON object without markdown or explanation.
+{{EXTRA_INSTRUCTION}}

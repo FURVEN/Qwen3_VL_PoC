@@ -225,53 +225,54 @@ def test_unknown_split_argument_is_rejected(tmp_path: Path) -> None:
 
 
 @pytest.fixture
-def schema() -> config.SchemaConfig:
+def field_spec() -> config.SchemaConfig:
+    """Manifest validation reads the saved file directly, not a runtime spec."""
     return config.load_schema_config(REPO_ROOT / "configs" / "schema.yaml")
 
 
-def test_valid_ground_truth_passes(schema: config.SchemaConfig) -> None:
-    manifest.validate_against_schema([_record()], schema)
+def test_valid_ground_truth_passes(field_spec: config.SchemaConfig) -> None:
+    manifest.validate_against_schema([_record()], field_spec)
 
 
-def test_missing_ground_truth_field_is_rejected(schema: config.SchemaConfig) -> None:
+def test_missing_ground_truth_field_is_rejected(field_spec: config.SchemaConfig) -> None:
     truth = dict(_record().ground_truth)
     del truth["currency"]
 
     with pytest.raises(manifest.ManifestError, match="missing 'currency'"):
-        manifest.validate_against_schema([_record(ground_truth=truth)], schema)
+        manifest.validate_against_schema([_record(ground_truth=truth)], field_spec)
 
 
-def test_extra_ground_truth_field_is_rejected(schema: config.SchemaConfig) -> None:
+def test_extra_ground_truth_field_is_rejected(field_spec: config.SchemaConfig) -> None:
     truth = dict(_record().ground_truth) | {"tax_amount": 10}
 
     with pytest.raises(manifest.ManifestError, match="not in the schema"):
-        manifest.validate_against_schema([_record(ground_truth=truth)], schema)
+        manifest.validate_against_schema([_record(ground_truth=truth)], field_spec)
 
 
-def test_wrong_ground_truth_type_is_rejected(schema: config.SchemaConfig) -> None:
+def test_wrong_ground_truth_type_is_rejected(field_spec: config.SchemaConfig) -> None:
     truth = dict(_record().ground_truth) | {"total_amount": "120000"}
 
     with pytest.raises(manifest.ManifestError, match="is str but the schema says"):
-        manifest.validate_against_schema([_record(ground_truth=truth)], schema)
+        manifest.validate_against_schema([_record(ground_truth=truth)], field_spec)
 
 
 def test_boolean_is_not_accepted_for_an_integer_field(
-    schema: config.SchemaConfig,
+    field_spec: config.SchemaConfig,
 ) -> None:
     truth = dict(_record().ground_truth) | {"total_amount": True}
 
     with pytest.raises(manifest.ManifestError, match="is a boolean"):
-        manifest.validate_against_schema([_record(ground_truth=truth)], schema)
+        manifest.validate_against_schema([_record(ground_truth=truth)], field_spec)
 
 
-def test_null_is_allowed_for_any_field(schema: config.SchemaConfig) -> None:
+def test_null_is_allowed_for_any_field(field_spec: config.SchemaConfig) -> None:
     truth = dict(_record().ground_truth) | {"total_amount": None}
 
-    manifest.validate_against_schema([_record(ground_truth=truth)], schema)
+    manifest.validate_against_schema([_record(ground_truth=truth)], field_spec)
 
 
-def test_document_type_mismatch_is_rejected(schema: config.SchemaConfig) -> None:
+def test_document_type_mismatch_is_rejected(field_spec: config.SchemaConfig) -> None:
     with pytest.raises(manifest.ManifestError, match="does not match schema"):
         manifest.validate_against_schema(
-            [_record(document_type="synthetic_receipt")], schema
+            [_record(document_type="synthetic_receipt")], field_spec
         )

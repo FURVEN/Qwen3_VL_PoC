@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import shutil
+import sys
 from pathlib import Path
 from typing import Any, Callable
 
@@ -135,20 +136,25 @@ def _extractor(
         document_id = kwargs["document_id"]
         outcome = (outcome_by_id or {}).get(document_id, "ok")
         request_id = kwargs.get("request_id") or extraction.new_request_id()
+        validation = {
+            "missing_fields": [],
+            "unexpected_fields": [],
+            "type_errors": [],
+        }
         base: dict[str, Any] = {
             "contract_version": "1",
             "request_id": request_id,
-            "source": {"filename": kwargs["filename"], "document_id": document_id},
+            "source": {
+                "filename": kwargs["filename"],
+                "document_id": document_id,
+                "page_count": 1,
+            },
             "status": extraction.STATUS_OK,
             "error": None,
             "parsing_success": True,
             "schema_validation_success": True,
             "candidate_fields": dict(GOOD_FIELDS),
-            "validation": {
-                "missing_fields": [],
-                "unexpected_fields": [],
-                "type_errors": [],
-            },
+            "validation": dict(validation),
             "prediction": {
                 "document_id": document_id,
                 "document_type": "synthetic_invoice",
@@ -156,6 +162,25 @@ def _extractor(
                 "warnings": [],
             },
             "raw_response": json.dumps(GOOD_FIELDS),
+            "pages": [
+                {
+                    "page": 1,
+                    "status": extraction.STATUS_OK,
+                    "error": None,
+                    "parsing_success": True,
+                    "schema_validation_success": True,
+                    "candidate_fields": dict(GOOD_FIELDS),
+                    "validation": dict(validation),
+                    "warnings": [],
+                    "raw_response": json.dumps(GOOD_FIELDS),
+                    "runtime": {
+                        "inference_latency_ms": 2180,
+                        "peak_vram_mb": 17920,
+                        "peak_vram_reserved_mb": 18432,
+                    },
+                }
+            ],
+            "field_sources": {key: 1 for key in GOOD_FIELDS},
             "model": {"model_id": "Qwen/Qwen3-VL-8B-Instruct"},
             "runtime": {
                 "latency_ms": 2310,
@@ -175,6 +200,21 @@ def _extractor(
             validation=None,
             prediction=None,
             raw_response=None,
+            field_sources=None,
+            pages=[
+                {
+                    "page": 1,
+                    "status": extraction.STATUS_INFERENCE_ERROR,
+                    "error": {"code": "inference_failed", "message": "CUDA out of memory"},
+                    "parsing_success": None,
+                    "schema_validation_success": None,
+                    "candidate_fields": None,
+                    "validation": None,
+                    "warnings": [],
+                    "raw_response": None,
+                    "runtime": None,
+                }
+            ],
         )
         return base
 
@@ -237,9 +277,31 @@ def test_raw_responses_are_kept_separately(tmp_path, dataset, configs) -> None:
 
     raw = run_artifacts.read_jsonl(summary.run_path / "raw_responses.jsonl")
     assert len(raw) == 2
-    assert set(raw[0]) == {"document_id", "request_id", "attempt", "raw_response"}
+    assert set(raw[0]) == {
+        "document_id", "request_id", "attempt", "page", "raw_response",
+    }
     predictions = run_artifacts.read_jsonl(summary.run_path / "predictions.jsonl")
     assert "raw_response" not in predictions[0]
+
+
+def test_every_page_of_a_document_is_recorded(tmp_path, dataset, configs) -> None:
+    """A multi-page document must not lose pages 2..N from the ledger."""
+
+    def two_pages(**kwargs: Any) -> dict[str, Any]:
+        response = _extractor()(**kwargs)
+        second = dict(response["pages"][0])
+        second["page"] = 2
+        second["raw_response"] = '{"page": 2}'
+        response["pages"] = [response["pages"][0], second]
+        response["raw_response"] = None
+        response["source"]["page_count"] = 2
+        return response
+
+    summary = _run(tmp_path, dataset, configs, extract_fn=two_pages)
+
+    raw = run_artifacts.read_jsonl(summary.run_path / "raw_responses.jsonl")
+    assert len(raw) == 4
+    assert sorted({entry["page"] for entry in raw}) == [1, 2]
 
 
 def test_metadata_records_the_run(tmp_path, dataset, configs) -> None:
@@ -292,6 +354,36 @@ def test_a_failed_document_writes_no_raw_response(tmp_path, dataset, configs) ->
 
     raw = run_artifacts.read_jsonl(summary.run_path / "raw_responses.jsonl")
     assert [entry["document_id"] for entry in raw] == ["SYN-000002"]
+
+
+def test_an_unexpected_exception_does_not_end_the_batch(
+    tmp_path, dataset, configs
+) -> None:
+    """SPEC.md 15: one document must not cost the rest of a long run."""
+
+    def explode(**kwargs: Any) -> dict[str, Any]:
+        if kwargs["document_id"] == "SYN-000001":
+            raise RuntimeError("something nobody predicted")
+        return _extractor()(**kwargs)
+
+    summary = _run(tmp_path, dataset, configs, extract_fn=explode)
+
+    assert summary.processed_count == 2
+    assert summary.completed_count == 1
+    predictions = run_artifacts.read_jsonl(summary.run_path / "predictions.jsonl")
+    assert predictions[0]["status"] == extraction.STATUS_INFERENCE_ERROR
+    assert predictions[0]["error"]["code"] == "unexpected_error"
+    assert "RuntimeError" in predictions[0]["error"]["message"]
+
+
+def test_a_broken_prompt_still_ends_the_batch(tmp_path, dataset, configs) -> None:
+    """A configuration fault is wrong for every document, so it must stop."""
+
+    def broken(**kwargs: Any) -> dict[str, Any]:
+        raise extraction.ExtractionError("the prompt has no placeholder")
+
+    with pytest.raises(extraction.ExtractionError):
+        _run(tmp_path, dataset, configs, extract_fn=broken)
 
 
 def test_a_missing_image_becomes_an_input_error(tmp_path, dataset, configs) -> None:
@@ -483,3 +575,54 @@ def test_a_new_run_needs_every_input(tmp_path, dataset, configs) -> None:
 def test_a_missing_lockfile_is_reported(tmp_path, dataset, configs) -> None:
     with pytest.raises(baseline_runner.BaselineError, match="lockfile not found"):
         _run(tmp_path, dataset, configs, lockfile_path=tmp_path / "absent.txt")
+
+
+# --- Lockfile selection (CLAUDE.md: the two lockfiles must not be mixed) ----
+
+
+def test_each_platform_expects_its_own_lockfile() -> None:
+    assert baseline_runner.expected_lockfile_name("win32") == "requirements-local.lock.txt"
+    assert baseline_runner.expected_lockfile_name("linux") == "requirements-runpod.lock.txt"
+    assert baseline_runner.expected_lockfile_name("darwin") == "requirements-runpod.lock.txt"
+
+
+def test_the_other_platforms_lockfile_is_never_substituted(
+    tmp_path: Path, dataset: Path, configs: dict
+) -> None:
+    """On the pod, snapshotting the Windows lockfile would record a lie."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    wrong = (
+        "requirements-runpod.lock.txt"
+        if sys.platform.startswith("win")
+        else "requirements-local.lock.txt"
+    )
+    (root / wrong).write_text("torch==2.4.0\n", encoding="utf-8")
+
+    with pytest.raises(baseline_runner.BaselineError) as excinfo:
+        _run(
+            tmp_path, dataset, configs,
+            lockfile_path=None, repository_root=root,
+        )
+
+    message = str(excinfo.value)
+    assert baseline_runner.expected_lockfile_name() in message
+    assert "different platform" in message
+
+
+def test_this_platforms_lockfile_is_found_automatically(
+    tmp_path: Path, dataset: Path, configs: dict
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / baseline_runner.expected_lockfile_name()).write_text(
+        "pytest==9.1.1\n", encoding="utf-8"
+    )
+
+    summary = _run(
+        tmp_path, dataset, configs, lockfile_path=None, repository_root=root
+    )
+
+    assert (summary.run_path / "environment.lock.txt").read_text(
+        encoding="utf-8"
+    ) == "pytest==9.1.1\n"

@@ -72,7 +72,9 @@ def test_committed_configs_load(monkeypatch: pytest.MonkeyPatch) -> None:
     assert loaded.model.model.allow_cpu_offload is False
     assert loaded.model.model.quantization is None
     assert loaded.model.generation.do_sample is False
-    assert loaded.input.allowed_extensions == (".png", ".jpg", ".jpeg")
+    assert loaded.input.allowed_extensions == (".png", ".jpg", ".jpeg", ".pdf")
+    assert loaded.input.max_pdf_pages == 10
+    assert loaded.input.pdf_render_dpi == 150
     assert loaded.schema.document_type == "synthetic_invoice"
     assert loaded.dataset is not None and loaded.dataset.split.test == 1.0
     assert loaded.evaluation is not None and loaded.evaluation.fuzzy_matching is False
@@ -322,6 +324,23 @@ def test_null_pixel_bounds_are_allowed(sandbox: Path) -> None:
 
 
 # --- Input contract --------------------------------------------------------
+
+
+def test_pdf_page_limit_must_be_positive(sandbox: Path) -> None:
+    path = sandbox / "configs" / "input.yaml"
+    _patch_yaml(path, lambda data: data["input"].update({"max_pdf_pages": 0}))
+
+    with pytest.raises(config.ConfigError, match="'input.max_pdf_pages' must be >="):
+        config.load_input_config(path)
+
+
+def test_pdf_render_dpi_must_be_sane(sandbox: Path) -> None:
+    """A wild dpi would blow past the decode-pixel guard on every page."""
+    path = sandbox / "configs" / "input.yaml"
+    _patch_yaml(path, lambda data: data["input"].update({"pdf_render_dpi": 5000}))
+
+    with pytest.raises(config.ConfigError, match="'input.pdf_render_dpi' must be <="):
+        config.load_input_config(path)
 
 
 def test_allowed_extensions_must_include_the_dot(sandbox: Path) -> None:
@@ -617,3 +636,159 @@ def test_committed_yaml_configs_have_no_carriage_returns() -> None:
     ]
 
     assert offenders == []
+
+
+# --- Field specification typed at request time -----------------------------
+
+
+def test_a_bare_name_is_a_required_string() -> None:
+    spec = config.parse_field_spec("invoice_no")
+
+    assert [(f.name, f.type, f.required) for f in spec.fields] == [
+        ("invoice_no", "string", True)
+    ]
+
+
+def test_types_and_optionality_are_read() -> None:
+    spec = config.parse_field_spec(
+        "total_amount: number\nline_count: integer\nnote: string, optional\npaid: boolean"
+    )
+
+    assert [(f.name, f.type, f.required) for f in spec.fields] == [
+        ("total_amount", "number", True),
+        ("line_count", "integer", True),
+        ("note", "string", False),
+        ("paid", "boolean", True),
+    ]
+
+
+def test_blank_lines_and_comments_are_ignored() -> None:
+    spec = config.parse_field_spec("# what to pull\n\ninvoice_no\n\n  # trailing\n")
+
+    assert spec.field_names == ("invoice_no",)
+
+
+def test_an_unusable_field_name_is_rejected() -> None:
+    with pytest.raises(config.FieldSpecError, match="not a usable field name"):
+        config.parse_field_spec("Invoice No")
+
+
+def test_a_repeated_field_is_rejected() -> None:
+    with pytest.raises(config.FieldSpecError, match="more than once"):
+        config.parse_field_spec("invoice_no\ninvoice_no")
+
+
+def test_an_unknown_type_is_rejected() -> None:
+    with pytest.raises(config.FieldSpecError, match="not understood"):
+        config.parse_field_spec("total: money")
+
+
+def test_an_empty_list_is_rejected() -> None:
+    with pytest.raises(config.FieldSpecError, match="at least one field"):
+        config.parse_field_spec("   \n\n")
+
+
+def test_every_bad_line_is_reported_at_once() -> None:
+    with pytest.raises(config.FieldSpecError) as excinfo:
+        config.parse_field_spec("Invoice No\ntotal: money")
+
+    message = str(excinfo.value)
+    assert "not a usable field name" in message
+    assert "not understood" in message
+
+
+def test_too_many_fields_is_rejected() -> None:
+    listing = "\n".join(f"field_{index}" for index in range(config.MAX_SPEC_FIELDS + 1))
+
+    with pytest.raises(config.FieldSpecError, match="exceeds the limit"):
+        config.parse_field_spec(listing)
+
+
+def test_an_overlong_instruction_is_rejected() -> None:
+    with pytest.raises(config.FieldSpecError, match="the limit is"):
+        config.parse_field_spec(
+            "invoice_no", instruction="x" * (config.MAX_INSTRUCTION_CHARS + 1)
+        )
+
+
+def test_the_same_request_always_gets_the_same_identity() -> None:
+    """Two runs are only comparable when this value matches."""
+    first = config.parse_field_spec("invoice_no\ntotal_amount: number", instruction="a")
+    second = config.parse_field_spec("invoice_no\ntotal_amount: number", instruction="a")
+
+    assert first.version == second.version
+    assert first.version.startswith("request:")
+
+
+def test_a_different_instruction_changes_the_identity() -> None:
+    """The model is being asked something else, so the result is not the same."""
+    base = config.parse_field_spec("invoice_no", instruction="a")
+    other = config.parse_field_spec("invoice_no", instruction="b")
+
+    assert base.version != other.version
+
+
+def test_a_different_field_list_changes_the_identity() -> None:
+    assert (
+        config.parse_field_spec("invoice_no").version
+        != config.parse_field_spec("invoice_no\ndate").version
+    )
+
+
+def test_a_saved_schema_becomes_the_same_runtime_shape(sandbox: Path) -> None:
+    spec = config.load_schema_config(sandbox / "configs" / "schema.yaml").to_field_spec()
+
+    assert spec.version == "synthetic-invoice-v1"
+    assert spec.source == "file:schema.yaml"
+    assert spec.field_names == (
+        "invoice_no", "date", "supplier", "currency", "total_amount", "reference_note",
+    )
+
+
+def test_a_spec_round_trips_through_its_text_form(sandbox: Path) -> None:
+    """What the UI prefills must parse back to the same fields."""
+    saved = config.load_schema_config(sandbox / "configs" / "schema.yaml").to_field_spec()
+
+    reparsed = config.parse_field_spec(config.field_spec_to_text(saved))
+
+    assert [(f.name, f.type, f.required) for f in reparsed.fields] == [
+        (f.name, f.type, f.required) for f in saved.fields
+    ]
+
+
+def test_replacing_the_instruction_keeps_the_fields(sandbox: Path) -> None:
+    saved = config.load_schema_config(sandbox / "configs" / "schema.yaml").to_field_spec()
+
+    updated = config.replace_instruction(saved, "The total is on the last page.")
+
+    assert updated.fields == saved.fields
+    assert updated.instruction == "The total is on the last page."
+    assert updated.version != saved.version
+
+
+# --- Prompt templates with an instruction slot -----------------------------
+
+
+def test_the_v2_prompt_accepts_an_instruction() -> None:
+    prompt = config.load_prompt(REPO_ROOT / "prompts" / "extraction-v2.txt")
+
+    assert prompt.accepts_instruction is True
+
+
+def test_the_v1_prompt_has_no_instruction_slot() -> None:
+    prompt = config.load_prompt(REPO_ROOT / "prompts" / "extraction-v1.txt")
+
+    assert prompt.accepts_instruction is False
+
+
+def test_a_repeated_instruction_slot_is_rejected(sandbox: Path) -> None:
+    path = sandbox / "prompts" / "extraction-v1.txt"
+    path.write_text(
+        f"{config.PROMPT_PLACEHOLDER}\n{config.INSTRUCTION_PLACEHOLDER}\n"
+        f"{config.INSTRUCTION_PLACEHOLDER}\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(config.ConfigError, match="at most once"):
+        config.load_prompt(path)
+

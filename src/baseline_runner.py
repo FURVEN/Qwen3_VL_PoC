@@ -13,6 +13,7 @@ interrupted run resumes exactly where it stopped.
 from __future__ import annotations
 
 import hashlib
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -23,7 +24,12 @@ from src import extraction, manifest as manifest_module, run_artifacts
 from src.config import AppConfig, load_all
 from src.model_loader import ModelBundle, load_model
 
-__all__ = ["BaselineError", "BaselineSummary", "run_baseline"]
+__all__ = [
+    "BaselineError",
+    "BaselineSummary",
+    "expected_lockfile_name",
+    "run_baseline",
+]
 
 
 class BaselineError(Exception):
@@ -224,18 +230,47 @@ def _create_run_directory(
         )
 
 
+def expected_lockfile_name(platform_name: str | None = None) -> str:
+    """The lockfile that describes the given platform.
+
+    Windows and the CUDA pod need different pinned builds, and a run that
+    snapshots the wrong one records an environment it never used. CLAUDE.md
+    forbids mixing them, so this picks one rather than falling back.
+    """
+    name = sys.platform if platform_name is None else platform_name
+    return (
+        "requirements-local.lock.txt"
+        if name.startswith("win")
+        else "requirements-runpod.lock.txt"
+    )
+
+
 def _resolve_lockfile(explicit: Path | None, repository_root: Path) -> Path:
-    """Pick the lockfile that describes this machine, unless one was named."""
+    """Pick this platform's lockfile, unless one was named explicitly."""
     if explicit is not None:
         if not explicit.is_file():
             raise BaselineError(f"{explicit}: lockfile not found")
         return explicit
-    for candidate in ("requirements-runpod.lock.txt", "requirements-local.lock.txt"):
-        path = repository_root / candidate
-        if path.is_file():
-            return path
+
+    expected = expected_lockfile_name()
+    path = repository_root / expected
+    if path.is_file():
+        return path
+
+    other = (
+        "requirements-runpod.lock.txt"
+        if expected == "requirements-local.lock.txt"
+        else "requirements-local.lock.txt"
+    )
+    hint = ""
+    if (repository_root / other).is_file():
+        hint = (
+            f" {other} exists but describes a different platform and must not be "
+            "snapshotted for this run."
+        )
     raise BaselineError(
-        "no lockfile found; pass --lockfile so the run records its environment"
+        f"{path} not found; create it from a successful install on this machine "
+        f"(pip freeze --exclude-editable > {expected}) or pass --lockfile.{hint}"
     )
 
 
@@ -461,7 +496,7 @@ def _extract_one(
             message=message,
             bundle=bundle,
             prompt=app.prompt,
-            schema=app.schema,
+            field_spec=app.schema.to_field_spec(),
             document_id=record.document_id,
         )
 
@@ -479,15 +514,34 @@ def _extract_one(
             "the image on disk does not match the hash recorded in the manifest",
         )
 
-    return extract_fn(
-        image_bytes=image_bytes,
-        filename=filename,
-        bundle=bundle,
-        schema=app.schema,
-        prompt=app.prompt,
-        input_config=app.input,
-        document_id=record.document_id,
-    )
+    try:
+        return extract_fn(
+            image_bytes=image_bytes,
+            filename=filename,
+            bundle=bundle,
+            field_spec=app.schema.to_field_spec(),
+            prompt=app.prompt,
+            input_config=app.input,
+            document_id=record.document_id,
+        )
+    except extraction.ExtractionError:
+        # An unusable prompt or schema is wrong for every document, so failing
+        # the batch is the right outcome rather than logging it a hundred times.
+        raise
+    except Exception as exc:
+        # The service function turns expected failures into a status. Anything
+        # that still escapes is unexpected, but losing the rest of a long batch
+        # to it is worse than recording it (SPEC.md 15). The exception type is
+        # kept in the message so a systematic fault is obvious in errors.jsonl
+        # rather than hidden.
+        return extraction.unexpected_error_response(
+            filename=filename,
+            exception=exc,
+            bundle=bundle,
+            prompt=app.prompt,
+            field_spec=app.schema.to_field_spec(),
+            document_id=record.document_id,
+        )
 
 
 def _resolve_image_path(image_path: str, image_root: Path | None) -> Path:
@@ -525,14 +579,19 @@ def _write_ledgers(
         },
     )
 
-    if response.get("raw_response") is not None:
+    # One line per page. A multi-page document has no single raw response, so
+    # writing only the document-level field would silently lose pages 2..N.
+    for page in response.get("pages") or ():
+        if page.get("raw_response") is None:
+            continue
         run_artifacts.append_jsonl(
             raw_path,
             {
                 "document_id": record.document_id,
                 "request_id": response["request_id"],
                 "attempt": attempt,
-                "raw_response": response["raw_response"],
+                "page": page["page"],
+                "raw_response": page["raw_response"],
             },
         )
 

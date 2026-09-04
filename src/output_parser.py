@@ -18,7 +18,7 @@ import json
 from dataclasses import dataclass
 from typing import Any, Final, Mapping
 
-from src.config import SchemaConfig
+from src.config import FieldSpec
 
 __all__ = [
     "WARNING_FENCE_REMOVED",
@@ -155,22 +155,22 @@ def _outermost_object(text: str) -> str | None:
 
 
 def validate_candidate(
-    candidate: Mapping[str, Any], schema: SchemaConfig
+    candidate: Mapping[str, Any], field_spec: FieldSpec
 ) -> ValidationResult:
-    """Check the candidate against the schema without changing it.
+    """Check the candidate against the requested fields without changing it.
 
-    Every schema key must be present; ``null`` is always an acceptable value,
-    because ``required`` marks the fields document_accuracy counts, not the
-    parser's null policy (SPEC.md 9).
+    Every requested key must be present; ``null`` is always an acceptable
+    value, because ``required`` marks the fields document_accuracy counts, not
+    the parser's null policy (SPEC.md 9).
     """
     present = set(candidate)
-    expected = set(schema.field_names)
+    expected = set(field_spec.field_names)
 
-    missing = tuple(name for name in schema.field_names if name not in present)
+    missing = tuple(name for name in field_spec.field_names if name not in present)
     unexpected = tuple(sorted(present - expected))
 
     mismatches: list[TypeMismatch] = []
-    for schema_field in schema.fields:
+    for schema_field in field_spec.fields:
         if schema_field.name not in candidate:
             continue
         value = candidate[schema_field.name]

@@ -7,7 +7,11 @@ that need a GPU, a network and several minutes.
 Together they are the completion evidence for Step 3 and for the GPU half of
 Steps 4, 5 and 6: the model loads on CUDA in bfloat16 with nothing offloaded,
 one image produces a raw response, the service function returns a contract
-response, and the web handler works against the real model.
+response for both a saved and a typed field specification, and the web handler
+works against the real model.
+
+Because these never run locally, ``test_gpu_smoke_calls_the_real_api`` in
+tests/test_api_drift.py checks their call shapes on CPU. Keep both in step.
 
 Run from the repository root, after generating the dataset:
 
@@ -19,7 +23,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -29,6 +32,7 @@ pytestmark = pytest.mark.gpu
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MODEL_CONFIG = REPO_ROOT / "configs" / "model-8b.yaml"
+PROMPT = REPO_ROOT / "prompts" / "extraction-v2.txt"
 DATASET_IMAGE = REPO_ROOT / "data" / "synthetic" / "images" / "SYN-000001.png"
 
 
@@ -38,9 +42,14 @@ def app() -> config.AppConfig:
         model_config_path=MODEL_CONFIG,
         input_config_path=REPO_ROOT / "configs" / "input.yaml",
         schema_path=REPO_ROOT / "configs" / "schema.yaml",
-        prompt_path=REPO_ROOT / "prompts" / "extraction-v1.txt",
+        prompt_path=PROMPT,
         web_config_path=REPO_ROOT / "configs" / "web.yaml",
     )
+
+
+@pytest.fixture(scope="module")
+def field_spec(app: config.AppConfig) -> config.FieldSpec:
+    return app.schema.to_field_spec()
 
 
 @pytest.fixture(scope="module")
@@ -99,10 +108,12 @@ def test_the_effective_generation_config_is_recorded(
 
 
 def test_the_chat_template_is_identified(
-    bundle: model_loader.ModelBundle, app: config.AppConfig
+    bundle: model_loader.ModelBundle,
+    app: config.AppConfig,
+    field_spec: config.FieldSpec,
 ) -> None:
     """SPEC.md 9: record whether the template injects a system prompt of its own."""
-    rendered = extraction.render_prompt(app.prompt, app.schema)
+    rendered = extraction.render_prompt(app.prompt, field_spec)
     messages = inference.build_messages(rendered, image=None)
     text = bundle.processor.apply_chat_template(
         messages, tokenize=False, add_generation_prompt=True
@@ -120,12 +131,15 @@ def test_the_chat_template_is_identified(
 
 
 def test_a_single_image_produces_a_raw_response(
-    bundle: model_loader.ModelBundle, app: config.AppConfig, image_bytes: bytes
+    bundle: model_loader.ModelBundle,
+    app: config.AppConfig,
+    field_spec: config.FieldSpec,
+    image_bytes: bytes,
 ) -> None:
     image = extraction.validate_and_decode_image(
         image_bytes, DATASET_IMAGE.name, app.input
     )
-    rendered = extraction.render_prompt(app.prompt, app.schema)
+    rendered = extraction.render_prompt(app.prompt, field_spec)
 
     result = inference.run_inference(bundle, image, rendered)
 
@@ -139,30 +153,36 @@ def test_a_single_image_produces_a_raw_response(
 
 
 def test_the_prompt_is_not_echoed_into_the_response(
-    bundle: model_loader.ModelBundle, app: config.AppConfig, image_bytes: bytes
+    bundle: model_loader.ModelBundle,
+    app: config.AppConfig,
+    field_spec: config.FieldSpec,
+    image_bytes: bytes,
 ) -> None:
-    """Only generated tokens are decoded, so the schema cannot leak back."""
+    """Only generated tokens are decoded, so the field list cannot leak back."""
     image = extraction.validate_and_decode_image(
         image_bytes, DATASET_IMAGE.name, app.input
     )
-    rendered = extraction.render_prompt(app.prompt, app.schema)
+    rendered = extraction.render_prompt(app.prompt, field_spec)
 
     result = inference.run_inference(bundle, image, rendered)
 
-    assert "Return every schema key exactly once" not in result.raw_response
+    assert "Return every field key exactly once" not in result.raw_response
 
 
 # --- Step 4: the extraction service ----------------------------------------
 
 
 def test_extract_document_returns_a_contract_response(
-    bundle: model_loader.ModelBundle, app: config.AppConfig, image_bytes: bytes
+    bundle: model_loader.ModelBundle,
+    app: config.AppConfig,
+    field_spec: config.FieldSpec,
+    image_bytes: bytes,
 ) -> None:
     response = extraction.extract_document(
         image_bytes=image_bytes,
         filename=DATASET_IMAGE.name,
         bundle=bundle,
-        schema=app.schema,
+        field_spec=field_spec,
         prompt=app.prompt,
         input_config=app.input,
         document_id="SYN-000001",
@@ -180,11 +200,38 @@ def test_extract_document_returns_a_contract_response(
     print(f"[gpu] runtime: {json.dumps(response['runtime'])}")
 
 
+def test_a_typed_field_list_and_instruction_reach_the_model(
+    bundle: model_loader.ModelBundle, app: config.AppConfig, image_bytes: bytes
+) -> None:
+    """The path the UI uses: fields decided per request, plus a free instruction."""
+    typed = config.parse_field_spec(
+        "invoice_no\ntotal_amount: integer",
+        document_type=app.schema.document_type,
+        instruction="Read the total from the bottom of the page.",
+    )
+
+    response = extraction.extract_document(
+        image_bytes=image_bytes,
+        filename=DATASET_IMAGE.name,
+        bundle=bundle,
+        field_spec=typed,
+        prompt=app.prompt,
+        input_config=app.input,
+    )
+
+    assert response["model"]["schema_version"].startswith("request:")
+    assert response["model"]["instruction_provided"] is True
+    print(f"\n[gpu] typed request status: {response['status']}")
+    print(f"[gpu] typed candidate_fields: {json.dumps(response['candidate_fields'])}")
+
+
 # --- Step 5: the web handler -----------------------------------------------
 
 
 def test_the_web_handler_works_against_the_real_model(
-    bundle: model_loader.ModelBundle, app: config.AppConfig
+    bundle: model_loader.ModelBundle,
+    app: config.AppConfig,
+    field_spec: config.FieldSpec,
 ) -> None:
     if not DATASET_IMAGE.is_file():
         pytest.skip("generate the dataset first")
@@ -192,8 +239,10 @@ def test_the_web_handler_works_against_the_real_model(
 
     display = web_app.handle_upload(
         str(DATASET_IMAGE),
+        config.field_spec_to_text(field_spec),
+        "",
         bundle=bundle,
-        schema=app.schema,
+        default_field_spec=field_spec,
         prompt=app.prompt,
         input_config=app.input,
         web_config=app.web,

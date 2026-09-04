@@ -42,8 +42,11 @@ GOOD_FIELDS = {
 
 
 @pytest.fixture(scope="module")
-def schema() -> config.SchemaConfig:
-    return config.load_schema_config(REPO_ROOT / "configs" / "schema.yaml")
+def field_spec() -> config.FieldSpec:
+    """The saved schema in its runtime form: the same shape the UI builds."""
+    return config.load_schema_config(
+        REPO_ROOT / "configs" / "schema.yaml"
+    ).to_field_spec()
 
 
 @pytest.fixture(scope="module")
@@ -136,7 +139,7 @@ def test_each_config_cross_validates_against_the_shared_files(
 
 
 def test_the_response_differs_only_by_the_model_identity(
-    schema, prompt, input_config
+    field_spec, prompt, input_config
 ) -> None:
     responses = {}
     for name, path in MODEL_CONFIGS.items():
@@ -145,7 +148,7 @@ def test_the_response_differs_only_by_the_model_identity(
             image_bytes=_png(),
             filename="SYN-000001.png",
             bundle=bundle,
-            schema=schema,
+            field_spec=field_spec,
             prompt=prompt,
             input_config=input_config,
             document_id="SYN-000001",
@@ -161,9 +164,9 @@ def test_the_response_differs_only_by_the_model_identity(
     assert eight == four
 
 
-def test_the_same_prompt_is_rendered_for_both(schema, prompt) -> None:
+def test_the_same_prompt_is_rendered_for_both(field_spec, prompt) -> None:
     """Prompt and schema are shared, so a comparison is like for like."""
-    rendered = extraction.render_prompt(prompt, schema)
+    rendered = extraction.render_prompt(prompt, field_spec)
 
     assert config.PROMPT_PLACEHOLDER not in rendered
 
@@ -279,13 +282,13 @@ def test_the_same_manifest_and_schema_are_snapshotted_for_both(
 
 @pytest.mark.parametrize("name", sorted(MODEL_CONFIGS))
 def test_the_ui_builds_with_either_config(
-    name: str, schema, prompt, input_config
+    name: str, field_spec, prompt, input_config
 ) -> None:
     web_config = config.load_web_config(REPO_ROOT / "configs" / "web.yaml")
 
     demo = web_app.build_interface(
         bundle=_bundle_for(config.load_model_config(MODEL_CONFIGS[name])),
-        schema=schema,
+        default_field_spec=field_spec,
         prompt=prompt,
         input_config=input_config,
         web_config=web_config,

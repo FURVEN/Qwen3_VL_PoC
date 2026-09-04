@@ -15,7 +15,7 @@ from typing import Any, Sequence
 
 from src import extraction
 from src.baseline_runner import BaselineError, run_baseline
-from src.config import ConfigError, load_all
+from src.config import ConfigError, FieldSpecError, load_all, replace_instruction
 from src.evaluation import EvaluationError, evaluate_run, write_artifacts
 from src.manifest import ManifestError
 from src.model_loader import ModelLoadError, load_model
@@ -108,6 +108,27 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--input-config", type=Path, required=True, help="input validation config path"
     )
+    parser.add_argument(
+        "--instruction",
+        default=None,
+        help=(
+            "extra instruction for this run, or @path to read it from a file; "
+            "requires a prompt template with an {{EXTRA_INSTRUCTION}} slot"
+        ),
+    )
+
+
+def _read_instruction(value: str | None) -> str:
+    """An instruction given inline, or with @path read from a file."""
+    if not value:
+        return ""
+    if value.startswith("@"):
+        path = Path(value[1:])
+        try:
+            return path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ConfigError(f"{path}: instruction file cannot be read ({exc})")
+    return value
 
 
 def cmd_infer(args: argparse.Namespace) -> int:
@@ -118,6 +139,11 @@ def cmd_infer(args: argparse.Namespace) -> int:
         prompt_path=args.prompt,
     )
     _warn_about_unknown_keys(app.unknown_keys)
+
+    field_spec = app.schema.to_field_spec()
+    instruction = _read_instruction(args.instruction)
+    if instruction.strip():
+        field_spec = replace_instruction(field_spec, instruction)
 
     bundle = load_model(app.model)
 
@@ -133,7 +159,7 @@ def cmd_infer(args: argparse.Namespace) -> int:
             message=f"the file could not be read ({exc.strerror or exc})",
             bundle=bundle,
             prompt=app.prompt,
-            schema=app.schema,
+            field_spec=field_spec,
         )
         _print_response(response)
         return 1
@@ -142,7 +168,7 @@ def cmd_infer(args: argparse.Namespace) -> int:
         image_bytes=image_bytes,
         filename=image_path.name,
         bundle=bundle,
-        schema=app.schema,
+        field_spec=field_spec,
         prompt=app.prompt,
         input_config=app.input,
     )
@@ -215,7 +241,7 @@ def cmd_web(args: argparse.Namespace) -> int:
 
     web_app.launch(
         bundle=bundle,
-        schema=app.schema,
+        default_field_spec=app.schema.to_field_spec(),
         prompt=app.prompt,
         input_config=app.input,
         web_config=app.web,
@@ -239,6 +265,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return int(args.handler(args))
     except (
         ConfigError,
+        FieldSpecError,
         ModelLoadError,
         ManifestError,
         BaselineError,

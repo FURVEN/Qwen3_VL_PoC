@@ -28,16 +28,17 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import PurePath
-from typing import Any, Callable, Final, Mapping
+from typing import Any, Callable, Final, Mapping, Sequence
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from src import output_parser
 from src.config import (
+    INSTRUCTION_PLACEHOLDER,
     PROMPT_PLACEHOLDER,
+    FieldSpec,
     InputConfig,
     PromptFile,
-    SchemaConfig,
     find_placeholders,
 )
 from src.inference import InferenceError, InferenceResult, run_inference
@@ -55,9 +56,14 @@ __all__ = [
     "new_request_id",
     "render_prompt",
     "schema_fields_json",
+    "PDF_SUFFIX",
+    "WARNING_MERGED_FROM_PAGES",
+    "decode_pages",
     "validate_and_decode_image",
+    "merge_page_candidates",
     "model_descriptor",
     "input_error_response",
+    "unexpected_error_response",
     "extract_document",
 ]
 
@@ -69,7 +75,14 @@ STATUS_SCHEMA_VALIDATION_FAILED: Final[str] = "schema_validation_failed"
 STATUS_INPUT_ERROR: Final[str] = "input_error"
 STATUS_INFERENCE_ERROR: Final[str] = "inference_error"
 
-# Pillow format names that correspond to the supported extensions.
+PDF_SUFFIX: Final[str] = ".pdf"
+_PDF_MAGIC: Final[bytes] = b"%PDF-"
+
+# Recorded on a prediction assembled from more than one page, so a merged
+# result is never mistaken for a single page's answer.
+WARNING_MERGED_FROM_PAGES: Final[str] = "merged_from_multiple_pages"
+
+# Pillow format names that correspond to the supported image extensions.
 _FORMAT_BY_EXTENSION: Final[Mapping[str, str]] = {
     ".png": "PNG",
     ".jpg": "JPEG",
@@ -99,20 +112,34 @@ def new_request_id() -> str:
 # --- Prompt ----------------------------------------------------------------
 
 
-def schema_fields_json(schema: SchemaConfig) -> str:
-    """The schema as the prompt shows it: key sorted, type and required only."""
-    payload = {
-        field.name: {"type": field.type, "required": field.required}
-        for field in schema.fields
-    }
+def schema_fields_json(field_spec: FieldSpec) -> str:
+    """The requested fields as the prompt shows them: key sorted, name to type.
+
+    ``required`` is deliberately not shown. Every field may come back ``null``
+    whatever its flag - the parser accepts that and only a missing *key* is an
+    error - so telling the model a field is required would only push it to
+    invent a value for something the page does not have. The flag still exists
+    for document_accuracy at evaluation time (SPEC.md 9, 12).
+    """
+    payload = {field.name: field.type for field in field_spec.fields}
     return json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False)
 
 
-def render_prompt(prompt: PromptFile, schema: SchemaConfig) -> str:
-    """Substitute the one supported placeholder exactly once.
+def render_instruction(instruction: str) -> str:
+    """The extra-instruction block, or nothing when none was given."""
+    text = instruction.strip()
+    if not text:
+        return ""
+    return f"\nAdditional instructions from the requester:\n{text}\n"
+
+
+def render_prompt(prompt: PromptFile, field_spec: FieldSpec) -> str:
+    """Fill the template from the requested fields and the extra instruction.
 
     A prompt that still contains a placeholder afterwards would be sent to the
-    model literally, so this raises rather than degrading quietly.
+    model literally, so this raises rather than degrading quietly. So does an
+    instruction with nowhere to go: dropping it silently would mean the model
+    never saw what the user asked for.
     """
     occurrences = prompt.text.count(PROMPT_PLACEHOLDER)
     if occurrences != 1:
@@ -120,7 +147,16 @@ def render_prompt(prompt: PromptFile, schema: SchemaConfig) -> str:
             f"{prompt.path}: expected {PROMPT_PLACEHOLDER} exactly once, "
             f"found {occurrences}"
         )
-    rendered = prompt.text.replace(PROMPT_PLACEHOLDER, schema_fields_json(schema))
+    if field_spec.instruction.strip() and not prompt.accepts_instruction:
+        raise ExtractionError(
+            f"{prompt.path}: an extra instruction was given but this template has "
+            f"no {INSTRUCTION_PLACEHOLDER} slot, so the instruction would be lost"
+        )
+
+    rendered = prompt.text.replace(PROMPT_PLACEHOLDER, schema_fields_json(field_spec))
+    rendered = rendered.replace(
+        INSTRUCTION_PLACEHOLDER, render_instruction(field_spec.instruction)
+    )
     remaining = sorted(set(find_placeholders(rendered)))
     if remaining:
         raise ExtractionError(
@@ -132,14 +168,15 @@ def render_prompt(prompt: PromptFile, schema: SchemaConfig) -> str:
 # --- Input validation ------------------------------------------------------
 
 
-def validate_and_decode_image(
+def decode_pages(
     image_bytes: bytes, filename: str, input_config: InputConfig
-) -> Image.Image:
-    """Validate one upload and return a decoded RGB image.
+) -> tuple[Image.Image, ...]:
+    """Validate one upload and return its pages as decoded RGB images.
 
+    An image file yields one page; a PDF yields one rendered image per page.
     The extension alone is not trusted: the real container format is checked,
-    and the pixel dimensions are read from the header and rejected before any
-    decode, so an oversized or degenerate image never allocates (SPEC.md 8).
+    and pixel dimensions are read from the header and rejected before any
+    decode, so an oversized or degenerate file never allocates (SPEC.md 8).
     """
     suffix = PurePath(filename).suffix.lower()
     if suffix not in input_config.allowed_extensions:
@@ -158,6 +195,93 @@ def validate_and_decode_image(
             f"{input_config.max_file_bytes} bytes",
         )
 
+    if suffix == PDF_SUFFIX:
+        return _render_pdf_pages(image_bytes, input_config)
+    return (_decode_image(image_bytes, suffix, input_config),)
+
+
+def validate_and_decode_image(
+    image_bytes: bytes, filename: str, input_config: InputConfig
+) -> Image.Image:
+    """The first page of an upload. Kept for callers that want one image."""
+    return decode_pages(image_bytes, filename, input_config)[0]
+
+
+def _render_pdf_pages(
+    pdf_bytes: bytes, input_config: InputConfig
+) -> tuple[Image.Image, ...]:
+    """Rasterise every page of a PDF at the configured resolution.
+
+    Scanned documents carry no extractable text layer, so pages are handed to
+    the model as images, exactly like a photographed page.
+    """
+    if not pdf_bytes.startswith(_PDF_MAGIC):
+        raise InputRejected(
+            "format_mismatch",
+            "the file has a .pdf extension but does not start with a PDF header",
+        )
+    try:
+        import pypdfium2
+    except ImportError as exc:  # pragma: no cover - dependency is declared
+        raise InputRejected(
+            "pdf_unsupported",
+            f"PDF support requires pypdfium2, which is not installed ({exc})",
+        )
+
+    scale = input_config.pdf_render_dpi / 72.0
+    try:
+        document = pypdfium2.PdfDocument(pdf_bytes)
+    except Exception as exc:
+        raise InputRejected("unreadable_pdf", f"the PDF could not be opened ({exc})")
+
+    try:
+        page_count = len(document)
+        if page_count < 1:
+            raise InputRejected("unreadable_pdf", "the PDF has no pages")
+        if page_count > input_config.max_pdf_pages:
+            raise InputRejected(
+                "too_many_pages",
+                f"{page_count} pages exceeds the limit of "
+                f"{input_config.max_pdf_pages}",
+            )
+
+        pages: list[Image.Image] = []
+        for number in range(page_count):
+            try:
+                rendered = document[number].render(scale=scale).to_pil()
+            except Exception as exc:
+                raise InputRejected(
+                    "unreadable_pdf",
+                    f"page {number + 1} could not be rendered ({exc})",
+                )
+            _check_dimensions(rendered.size, input_config, where=f"page {number + 1}")
+            pages.append(rendered.convert("RGB"))
+        return tuple(pages)
+    finally:
+        document.close()
+
+
+def _check_dimensions(
+    size: tuple[int, int], input_config: InputConfig, *, where: str = "the image"
+) -> None:
+    width, height = size
+    if width > input_config.max_width or height > input_config.max_height:
+        raise InputRejected(
+            "image_too_large",
+            f"{where} is {width}x{height}, which exceeds the limit of "
+            f"{input_config.max_width}x{input_config.max_height}",
+        )
+    if width * height > input_config.max_decode_pixels:
+        raise InputRejected(
+            "image_too_large",
+            f"{where} has {width * height} pixels, which exceeds the decode "
+            f"limit of {input_config.max_decode_pixels}",
+        )
+
+
+def _decode_image(
+    image_bytes: bytes, suffix: str, input_config: InputConfig
+) -> Image.Image:
     try:
         image = Image.open(io.BytesIO(image_bytes))
     except (UnidentifiedImageError, OSError, ValueError) as exc:
@@ -172,19 +296,7 @@ def validate_and_decode_image(
                 f"{suffix} extension declares {expected}",
             )
 
-    width, height = image.size
-    if width > input_config.max_width or height > input_config.max_height:
-        raise InputRejected(
-            "image_too_large",
-            f"{width}x{height} exceeds the limit of "
-            f"{input_config.max_width}x{input_config.max_height}",
-        )
-    if width * height > input_config.max_decode_pixels:
-        raise InputRejected(
-            "image_too_large",
-            f"{width * height} pixels exceeds the decode limit of "
-            f"{input_config.max_decode_pixels}",
-        )
+    _check_dimensions(image.size, input_config)
 
     try:
         if input_config.apply_exif_orientation:
@@ -198,14 +310,22 @@ def validate_and_decode_image(
 
 
 def model_descriptor(
-    bundle: ModelBundle, prompt: PromptFile, schema: SchemaConfig
+    bundle: ModelBundle, prompt: PromptFile, field_spec: FieldSpec
 ) -> dict[str, Any]:
-    """The identity block every response carries, so a result is traceable."""
+    """The identity block every response carries, so a result is traceable.
+
+    ``schema_version`` names the field specification, whether it came from a
+    saved file or from what a user typed, so two results are only comparable
+    when this value matches.
+    """
     return {
         "model_id": bundle.model_id,
         "resolved_revision": bundle.resolved_revision,
         "prompt_version": prompt.version,
-        "schema_version": schema.version,
+        "schema_version": field_spec.version,
+        "field_spec_sha256": field_spec.sha256,
+        "field_spec_source": field_spec.source,
+        "instruction_provided": bool(field_spec.instruction.strip()),
         "generation_config": dict(bundle.effective_generation_config),
         "attn_implementation": bundle.attn_implementation,
         "device_map": dict(bundle.device_map),
@@ -221,19 +341,26 @@ def _response(
     status: str,
     error: Mapping[str, str] | None,
     model: Mapping[str, Any] | None,
+    page_count: int = 0,
     parsing_success: bool | None = None,
     schema_validation_success: bool | None = None,
     candidate_fields: Mapping[str, Any] | None = None,
     validation: Mapping[str, Any] | None = None,
     prediction: Mapping[str, Any] | None = None,
     raw_response: str | None = None,
+    pages: Sequence[Mapping[str, Any]] = (),
+    field_sources: Mapping[str, int | None] | None = None,
     runtime: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a response in the fixed field order of the contract."""
     return {
         "contract_version": CONTRACT_VERSION,
         "request_id": request_id,
-        "source": {"filename": filename, "document_id": document_id},
+        "source": {
+            "filename": filename,
+            "document_id": document_id,
+            "page_count": page_count,
+        },
         "status": status,
         "error": dict(error) if error is not None else None,
         "parsing_success": parsing_success,
@@ -242,9 +369,60 @@ def _response(
         "validation": dict(validation) if validation is not None else None,
         "prediction": dict(prediction) if prediction is not None else None,
         "raw_response": raw_response,
+        "pages": [dict(page) for page in pages],
+        "field_sources": dict(field_sources) if field_sources is not None else None,
         "model": dict(model) if model is not None else None,
         "runtime": dict(runtime) if runtime is not None else None,
     }
+
+
+def merge_page_candidates(
+    page_candidates: Sequence[Mapping[str, Any] | None], field_spec: FieldSpec
+) -> tuple[dict[str, Any] | None, dict[str, int | None]]:
+    """Combine per-page candidates into one document-level candidate.
+
+    For each schema key the first non-null value wins, reading pages in order,
+    which matches how a multi-page document repeats a header field or carries
+    it only on the first page. ``field_sources`` records the page each value
+    came from so nothing in the merged object is unexplained.
+
+    Keys are only present in the merge if some page produced them, and keys
+    outside the schema are carried through rather than dropped, so schema
+    validation still sees both a missing key and an invented one. Returns
+    ``None`` when no page produced a candidate at all - an all-null object
+    would otherwise validate and look like a successful extraction.
+    """
+    if not any(candidate is not None for candidate in page_candidates):
+        return None, {}
+
+    merged: dict[str, Any] = {}
+    sources: dict[str, int | None] = {}
+
+    for name in field_spec.field_names:
+        seen = False
+        value: Any = None
+        source: int | None = None
+        for number, candidate in enumerate(page_candidates, start=1):
+            if candidate is None or name not in candidate:
+                continue
+            seen = True
+            if candidate[name] is not None and source is None:
+                value = candidate[name]
+                source = number
+        if seen:
+            merged[name] = value
+            sources[name] = source
+
+    for number, candidate in enumerate(page_candidates, start=1):
+        if candidate is None:
+            continue
+        for key, value in candidate.items():
+            if key in field_spec.field_names or key in merged:
+                continue
+            merged[key] = value
+            sources[key] = number
+
+    return merged, sources
 
 
 def input_error_response(
@@ -254,7 +432,7 @@ def input_error_response(
     message: str,
     bundle: ModelBundle | None = None,
     prompt: PromptFile | None = None,
-    schema: SchemaConfig | None = None,
+    field_spec: FieldSpec | None = None,
     document_id: str | None = None,
     request_id: str | None = None,
 ) -> dict[str, Any]:
@@ -266,8 +444,8 @@ def input_error_response(
     one implementation (SPEC.md 2.4).
     """
     model = (
-        model_descriptor(bundle, prompt, schema)
-        if bundle is not None and prompt is not None and schema is not None
+        model_descriptor(bundle, prompt, field_spec)
+        if bundle is not None and prompt is not None and field_spec is not None
         else None
     )
     return _response(
@@ -280,6 +458,41 @@ def input_error_response(
     )
 
 
+def unexpected_error_response(
+    *,
+    filename: str,
+    exception: BaseException,
+    bundle: ModelBundle | None = None,
+    prompt: PromptFile | None = None,
+    field_spec: FieldSpec | None = None,
+    document_id: str | None = None,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    """Build an ``inference_error`` response for an exception that escaped.
+
+    ``extract_document`` converts every expected failure into a status, so
+    reaching this means something unforeseen happened. A long batch records it
+    and carries on instead of ending, and the exception type is preserved so a
+    fault that hits every document is visible rather than buried.
+    """
+    model = (
+        model_descriptor(bundle, prompt, field_spec)
+        if bundle is not None and prompt is not None and field_spec is not None
+        else None
+    )
+    return _response(
+        request_id=request_id or new_request_id(),
+        filename=filename,
+        document_id=document_id,
+        status=STATUS_INFERENCE_ERROR,
+        error={
+            "code": "unexpected_error",
+            "message": f"{type(exception).__name__}: {exception}",
+        },
+        model=model,
+    )
+
+
 # --- The service function --------------------------------------------------
 
 
@@ -288,14 +501,19 @@ def extract_document(
     image_bytes: bytes,
     filename: str,
     bundle: ModelBundle,
-    schema: SchemaConfig,
+    field_spec: FieldSpec,
     prompt: PromptFile,
     input_config: InputConfig,
     document_id: str | None = None,
     request_id: str | None = None,
     run_inference_fn: Callable[[ModelBundle, Any, str], InferenceResult] | None = None,
 ) -> dict[str, Any]:
-    """Extract the schema fields from one document image.
+    """Extract the schema fields from one document.
+
+    An image is one page; a PDF is as many pages as it has. Every page is
+    extracted on its own and the page candidates are merged into one
+    document-level result, because the schema describes a document and the
+    ground truth has one row per document.
 
     Returns an extraction response (SPEC.md 10). Never raises for a bad input,
     a failed generation or an unparseable answer; those are reported in
@@ -305,17 +523,17 @@ def extract_document(
     a fixed raw response so the contract can be exercised without a GPU.
     """
     request_id = request_id or new_request_id()
-    model = model_descriptor(bundle, prompt, schema)
+    model = model_descriptor(bundle, prompt, field_spec)
     inference_fn = run_inference_fn or run_inference
 
     # An unusable prompt is a configuration fault, not a property of this
     # document, so it stops the process instead of failing one record.
-    rendered_prompt = render_prompt(prompt, schema)
+    rendered_prompt = render_prompt(prompt, field_spec)
 
     started = time.perf_counter()
 
     try:
-        image = validate_and_decode_image(image_bytes, filename, input_config)
+        images = decode_pages(image_bytes, filename, input_config)
     except InputRejected as rejected:
         return _response(
             request_id=request_id,
@@ -326,97 +544,197 @@ def extract_document(
             model=model,
         )
 
-    try:
-        result = inference_fn(bundle, image, rendered_prompt)
-    except InferenceError as exc:
+    pages = [
+        _extract_page(number, image, bundle, field_spec, rendered_prompt, inference_fn)
+        for number, image in enumerate(images, start=1)
+    ]
+
+    merged, field_sources = merge_page_candidates(
+        [page["candidate_fields"] for page in pages], field_spec
+    )
+    runtime = _aggregate_runtime(started, pages)
+    raw_response = pages[0]["raw_response"] if len(pages) == 1 else None
+    parsing_success = any(page["parsing_success"] for page in pages)
+
+    common = {
+        "request_id": request_id,
+        "filename": filename,
+        "document_id": document_id,
+        "model": model,
+        "page_count": len(pages),
+        "pages": pages,
+        "raw_response": raw_response,
+        "runtime": runtime,
+    }
+
+    if all(page["status"] == STATUS_INFERENCE_ERROR for page in pages):
         return _response(
-            request_id=request_id,
-            filename=filename,
-            document_id=document_id,
+            **common,
             status=STATUS_INFERENCE_ERROR,
-            error={"code": "inference_failed", "message": str(exc)},
-            model=model,
-            runtime={
-                "latency_ms": _elapsed_ms(started),
-                "inference_latency_ms": None,
-                "peak_vram_mb": None,
-                "peak_vram_reserved_mb": None,
+            error={
+                "code": "inference_failed",
+                "message": _page_error_message(pages),
             },
         )
 
-    parsed = output_parser.parse_raw_response(result.raw_response)
-
-    if not parsed.parsing_success:
+    if merged is None:
         return _response(
-            request_id=request_id,
-            filename=filename,
-            document_id=document_id,
+            **common,
             status=STATUS_PARSE_FAILED,
-            error={"code": "json_not_found", "message": parsed.error or "unparseable"},
-            model=model,
+            error={"code": "json_not_found", "message": _page_error_message(pages)},
             parsing_success=False,
-            raw_response=result.raw_response,
-            runtime=_runtime(started, result),
         )
 
-    assert parsed.candidate_fields is not None
-    validation = output_parser.validate_candidate(parsed.candidate_fields, schema)
+    validation = output_parser.validate_candidate(merged, field_spec)
+    warnings = _collect_warnings(pages)
 
     if not validation.success:
         return _response(
-            request_id=request_id,
-            filename=filename,
-            document_id=document_id,
+            **common,
             status=STATUS_SCHEMA_VALIDATION_FAILED,
             error={
                 "code": "schema_validation_failed",
                 "message": _validation_message(validation),
             },
-            model=model,
-            parsing_success=True,
+            parsing_success=parsing_success,
             schema_validation_success=False,
-            candidate_fields=parsed.candidate_fields,
+            candidate_fields=merged,
             validation=validation.as_dict(),
-            raw_response=result.raw_response,
-            runtime=_runtime(started, result),
+            field_sources=field_sources,
         )
 
     prediction = {
         "document_id": document_id,
-        "document_type": schema.document_type,
-        "fields": {
-            name: parsed.candidate_fields[name] for name in schema.field_names
-        },
-        "warnings": list(parsed.warnings),
+        "document_type": field_spec.document_type,
+        "fields": {name: merged[name] for name in field_spec.field_names},
+        "warnings": warnings,
     }
     return _response(
-        request_id=request_id,
-        filename=filename,
-        document_id=document_id,
+        **common,
         status=STATUS_OK,
         error=None,
-        model=model,
-        parsing_success=True,
+        parsing_success=parsing_success,
         schema_validation_success=True,
-        candidate_fields=parsed.candidate_fields,
+        candidate_fields=merged,
         validation=validation.as_dict(),
         prediction=prediction,
-        raw_response=result.raw_response,
-        runtime=_runtime(started, result),
+        field_sources=field_sources,
     )
 
 
-def _elapsed_ms(started: float) -> int:
-    return int((time.perf_counter() - started) * 1000)
+def _extract_page(
+    number: int,
+    image: Any,
+    bundle: ModelBundle,
+    field_spec: FieldSpec,
+    rendered_prompt: str,
+    inference_fn: Callable[[ModelBundle, Any, str], InferenceResult],
+) -> dict[str, Any]:
+    """Run one page and record its own outcome, whatever it is."""
+    page: dict[str, Any] = {
+        "page": number,
+        "status": STATUS_OK,
+        "error": None,
+        "parsing_success": None,
+        "schema_validation_success": None,
+        "candidate_fields": None,
+        "validation": None,
+        "warnings": [],
+        "raw_response": None,
+        "runtime": None,
+    }
 
+    try:
+        result = inference_fn(bundle, image, rendered_prompt)
+    except InferenceError as exc:
+        page["status"] = STATUS_INFERENCE_ERROR
+        page["error"] = {"code": "inference_failed", "message": str(exc)}
+        return page
 
-def _runtime(started: float, result: InferenceResult) -> dict[str, Any]:
-    return {
-        "latency_ms": _elapsed_ms(started),
+    page["raw_response"] = result.raw_response
+    page["runtime"] = {
         "inference_latency_ms": result.inference_latency_ms,
         "peak_vram_mb": result.peak_vram_mb,
         "peak_vram_reserved_mb": result.peak_vram_reserved_mb,
     }
+
+    parsed = output_parser.parse_raw_response(result.raw_response)
+    page["parsing_success"] = parsed.parsing_success
+    page["warnings"] = list(parsed.warnings)
+    if not parsed.parsing_success:
+        page["status"] = STATUS_PARSE_FAILED
+        page["error"] = {
+            "code": "json_not_found",
+            "message": parsed.error or "unparseable",
+        }
+        return page
+
+    page["candidate_fields"] = parsed.candidate_fields
+    validation = output_parser.validate_candidate(parsed.candidate_fields, field_spec)
+    page["schema_validation_success"] = validation.success
+    page["validation"] = validation.as_dict()
+    if not validation.success:
+        # A page that alone does not satisfy the schema is normal in a
+        # multi-page document; the document-level verdict comes from the merge.
+        page["status"] = STATUS_SCHEMA_VALIDATION_FAILED
+        page["error"] = {
+            "code": "schema_validation_failed",
+            "message": _validation_message(validation),
+        }
+    return page
+
+
+def _collect_warnings(pages: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Warning codes from every page, deduplicated, in first-seen order."""
+    warnings: list[str] = []
+    for page in pages:
+        for code in page["warnings"]:
+            if code not in warnings:
+                warnings.append(code)
+    if len(pages) > 1 and WARNING_MERGED_FROM_PAGES not in warnings:
+        warnings.append(WARNING_MERGED_FROM_PAGES)
+    return warnings
+
+
+def _page_error_message(pages: Sequence[Mapping[str, Any]]) -> str:
+    parts = [
+        f"page {page['page']}: {page['error']['message']}"
+        for page in pages
+        if page["error"] is not None
+    ]
+    return "; ".join(parts) if parts else "no page produced a usable answer"
+
+
+def _aggregate_runtime(
+    started: float, pages: Sequence[Mapping[str, Any]]
+) -> dict[str, Any]:
+    """Document-level timings. Inference time sums; peak memory is the maximum."""
+    latencies = [
+        page["runtime"]["inference_latency_ms"]
+        for page in pages
+        if page["runtime"] is not None
+    ]
+    allocated = [
+        page["runtime"]["peak_vram_mb"]
+        for page in pages
+        if page["runtime"] is not None and page["runtime"]["peak_vram_mb"] is not None
+    ]
+    reserved = [
+        page["runtime"]["peak_vram_reserved_mb"]
+        for page in pages
+        if page["runtime"] is not None
+        and page["runtime"]["peak_vram_reserved_mb"] is not None
+    ]
+    return {
+        "latency_ms": _elapsed_ms(started),
+        "inference_latency_ms": sum(latencies) if latencies else None,
+        "peak_vram_mb": max(allocated) if allocated else None,
+        "peak_vram_reserved_mb": max(reserved) if reserved else None,
+    }
+
+
+def _elapsed_ms(started: float) -> int:
+    return int((time.perf_counter() - started) * 1000)
 
 
 def _validation_message(validation: output_parser.ValidationResult) -> str:

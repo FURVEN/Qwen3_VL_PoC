@@ -72,6 +72,7 @@ Document Image (합성 Dataset 또는 Web UI 업로드)
 - 선택적 비교 모델 `Qwen/Qwen3-VL-4B-Instruct` (Config 교체만으로 실행 가능하면 충분하며 필수 실행 대상은 아님)
 - CUDA GPU 기반 BF16 inference
 - 로컬 PNG/JPG/JPEG 단일 이미지 inference
+- PDF 입력. 페이지를 이미지로 렌더링해 페이지별로 추출하고 문서 단위로 병합
 - JSONL manifest 기반 batch inference
 - 고정된 문서별 Extraction Schema
 - 중앙화된 Prompt 및 Prompt Version 관리
@@ -87,7 +88,7 @@ Document Image (합성 Dataset 또는 Web UI 업로드)
 - 중단 후 재실행 시 완료 항목을 건너뛸 수 있는 최소 resume 기능
 - **단일 서비스 함수** `extraction.extract_document()`: 이미지 1장 → Extraction Response. CLI `infer`, Web UI, Batch Runner가 공통으로 사용
 - **Extraction Response Contract**: 프레임워크와 무관한 JSON 직렬화 가능 응답 구조. Phase 3 API 응답 본문으로 그대로 사용
-- **Web UI**: 단일 문서 이미지 업로드 → Extraction Response 화면 출력. 튜닝 기능 없음
+- **Web UI**: 추출할 필드 목록과 선택적 추가 지시를 입력하고 문서를 업로드해 Extraction Response를 화면에 출력. 튜닝 기능 없음
 
 ### 2.2 Conditional Follow-up — Do Not Implement Now
 
@@ -122,7 +123,7 @@ Document Image (합성 Dataset 또는 Web UI 업로드)
 - Phase 3 이전의 REST API 구현
 - vLLM/SGLang Serving
 - RPA·Backend 연계
-- 튜닝 UI, Prompt 편집 UI, 결과 수정 UI
+- 튜닝 UI, 결과 수정 UI
 - Web UI 인증·권한, 사용자 관리, 다중 사용자 동시 처리
 - Web UI 결과 이력 저장, Database
 - Queue / Worker
@@ -130,8 +131,7 @@ Document Image (합성 Dataset 또는 Web UI 업로드)
 - Kubernetes
 - CI/CD Pipeline
 - 운영 모니터링 및 SLA
-- 실데이터 또는 가명처리 데이터 반입 기능
-- PDF 다중 페이지 처리
+- 실데이터를 Dataset, Batch Run 또는 Git에 반입하는 기능
 
 ### 2.4 Extensibility Principles — Phase 2·3 대비 구조 원칙
 
@@ -245,9 +245,11 @@ Step 완료 근거 기준:
 
 ## 4. Privacy and Synthetic Dataset Policy
 
-현재 PoC는 실제 개인정보를 사용하지 않는 완전 합성 데이터만 사용한다.
+Dataset과 Batch 평가는 실제 개인정보를 사용하지 않는 완전 합성 데이터만 사용한다. Web UI 단건 업로드만 실제 업무 문서를 허용하며, 그 결과도 저장하지 않는다.
 
 ### Prohibited Inputs
+
+아래는 Dataset, Manifest, Batch Run, Artifact, Git에 대한 금지 목록이다. Web UI 단건 업로드는 `Web UI Upload Rules`를 따르며 이 목록의 적용을 받지 않는다.
 
 - 실제 고객·임직원·거래처 문서
 - 실제 문서를 마스킹하거나 이름만 치환한 자료
@@ -266,11 +268,13 @@ Step 완료 근거 기준:
 - Seed, Dataset/Template/Generator/Privacy Scan Version과 Image SHA-256을 manifest에 기록한다.
 - 생성에 사용된 Source Record와 렌더링 문자열, 파일 Metadata를 대상으로 개인정보 패턴 검사를 수행한다.
 - 개인정보 패턴 검사를 통과하지 못한 파일은 Dataset에 포함하지 않는다.
-- RunPod에는 검사 완료된 합성 Dataset만 전송한다.
+- RunPod에 Dataset으로 전송하는 것은 검사 완료된 합성 데이터뿐이다. Web UI 업로드는 별개 경로이며 Dataset이 되지 않는다.
 
 ### Web UI Upload Rules
 
-- Web UI에 업로드하는 문서도 합성 데이터 또는 승인된 테스트 문서만 사용한다.
+- Web UI 단건 업로드는 실제 업무 문서를 허용한다. Dataset, Manifest, Batch Run, Artifact, Git에는 합성 데이터만 들어간다. 이 경계가 실데이터 반입 정책의 전부다.
+- 업로드는 모델이 도는 기계로 전송된다. 로컬에 GPU가 없으면 그 기계는 RunPod Pod이므로, 외부 반출이 허용된 문서만 업로드한다.
+- 업로드 문서를 합성 Dataset이나 Ground Truth로 복사하지 않는다.
 - 업로드 이미지는 요청 처리 중 메모리 또는 Gradio 전용 임시 디렉터리에서만 다루고 `artifacts/`, `data/` 또는 결과 이력에 영구 저장하지 않는다.
 - Gradio가 업로드 파일을 임시 Cache에 기록할 수 있음을 전제로 전용 Temp Directory, 시작 시 정리, 최대 보존시간을 Config로 관리한다. "디스크에 전혀 기록되지 않음"을 보장한다고 표현하지 않는다.
 - 업로드 이미지 Binary, 추출 결과, 원본 파일명은 로그에 기록하지 않는다. 로그에는 `request_id`, 확장자, Byte 크기, 처리시간, 성공 여부만 남긴다.
@@ -412,6 +416,7 @@ Model Library     : Hugging Face Transformers
 Model Class       : Qwen3VLForConditionalGeneration
 Processor         : AutoProcessor
 Image Library     : Pillow
+PDF Rasteriser    : pypdfium2
 Runtime           : CUDA GPU
 Default Precision : BF16
 Config            : YAML
@@ -426,6 +431,7 @@ Testing           : pytest
 
 - Qwen3-VL 공식 최소 요구사항은 `transformers>=4.57`이다. 2026-09-02 Phase 1 초기 Pin은 `transformers==5.16.1`로 하고 RunPod GPU Smoke Test에서 호환성을 확인한다.
 - `device_map: auto`를 사용하는 환경은 `accelerate`를 명시적 Dependency로 포함한다.
+- PDF 페이지 렌더링은 `pypdfium2`를 사용한다. 시스템 패키지 설치가 필요 없고 Windows/Linux 휠이 제공되며 라이선스가 permissive하다. PyMuPDF는 AGPL, pdf2image는 poppler 별도 설치가 필요해 제외했다.
 - PyTorch/Torchvision은 RunPod CUDA Driver와 호환되는 동일 Release 조합을 사용한다.
 - `pyproject.toml`에는 공통 Dependency와 `dev`, `gpu`, `web` Group의 허용 범위를 기록한다. Windows Local 개발용 `requirements-local.lock.txt`와 Linux/CUDA RunPod용 `requirements-runpod.lock.txt`를 분리해 exact version으로 고정한다.
 - 2026-09-02 Phase 1 초기 Web UI Pin은 `gradio==6.26.0`이다. Pillow, PyYAML, pytest를 포함한 나머지 Dependency도 Lockfile에 exact version을 기록한다.
@@ -510,6 +516,8 @@ input:
   max_decode_pixels: 40000000
   verify_actual_format: true
   apply_exif_orientation: true
+  max_pdf_pages: 10
+  pdf_render_dpi: 150
 ```
 
 파일명 확장자만 신뢰하지 않는다. Pillow로 실제 형식을 확인하고 PNG/JPEG만 허용한다. Decode 전에 Pillow의 Decompression Bomb 방어를 활성화하고, Decode 후 가로·세로·총 Pixel 수를 다시 검증한다. EXIF Orientation을 적용한 뒤 RGB로 정규화한다. `image.max_pixels`는 Model Processor에 전달할 추론 해상도 상한이고, `input.max_decode_pixels`는 악성·비정상 압축 이미지 방어 상한이므로 서로 다른 값이다.
@@ -520,7 +528,10 @@ input:
 .png
 .jpg
 .jpeg
+.pdf
 ```
+
+PDF는 `input.pdf_render_dpi`로 페이지를 이미지로 렌더링한다. 스캔 문서는 텍스트 레이어가 없으므로 텍스트를 추출하지 않고 이미지로만 다룬다. 페이지 수가 `input.max_pdf_pages`를 넘으면 `too_many_pages`로 거부한다. 렌더링된 각 페이지도 `max_width`, `max_height`, `max_decode_pixels` 검사를 받는다.
 
 ### Single Image (CLI)
 
@@ -528,7 +539,7 @@ input:
 python -m src.cli infer \
   --config configs/model-8b.yaml \
   --schema configs/schema.yaml \
-  --prompt prompts/extraction-v1.txt \
+  --prompt prompts/extraction-v2.txt \
   --input-config configs/input.yaml \
   --image data/synthetic/images/SYN-000001.png
 ```
@@ -539,7 +550,7 @@ python -m src.cli infer \
 python -m src.cli baseline \
   --config configs/model-8b.yaml \
   --schema configs/schema.yaml \
-  --prompt prompts/extraction-v1.txt \
+  --prompt prompts/extraction-v2.txt \
   --input-config configs/input.yaml \
   --dataset-config configs/dataset.yaml \
   --evaluation-config configs/evaluation.yaml \
@@ -559,11 +570,20 @@ python -m src.cli baseline \
 
 ## 9. Schema and Prompt Contract
 
-### Fixed Schema per Experiment
+### Field Specification
 
-Dynamic Schema를 사용하지 않는다. 동일한 Test Set에서 모델 또는 Adapter 간 자동 비교를 하려면 실험별 필드 목록이 고정되어야 한다.
+무엇을 추출할지는 **Field Specification**이 정한다. Field Specification은 두 곳에서 온다.
 
-Schema는 `configs/schema.yaml`에서 관리한다.
+1. **저장된 파일** (`configs/schema.yaml`) — Batch와 재현 가능한 Run이 사용한다.
+2. **요청 시 입력** — Web UI의 필드 목록 입력란. 실제 문서에서 무엇을 뽑을지 그때그때 정한다.
+
+둘은 런타임에서 같은 타입(`FieldSpec`)이고, 이후 파이프라인은 출처를 구분하지 않는다. Prompt는 Field Specification에서 렌더링되고, 응답은 같은 Field Specification으로 검증된다. 즉석 요청도 저장된 것과 똑같이 Key/Type 검사를 받는다.
+
+**Field Specification마다 고유 식별자를 갖는다.** 저장된 파일은 자신의 `version`을, 입력된 명세는 `request:<hash>`를 쓴다. Hash는 필드 목록·타입·required·document_type·추가 지시를 모두 반영하므로, 같은 요청은 항상 같은 식별자를, 다른 요청은 다른 식별자를 갖는다. 두 결과는 이 값이 같을 때만 비교 가능하다.
+
+Batch Run과 자동 평가는 저장된 파일만 사용한다. Ground Truth가 고정된 필드 집합을 전제하기 때문이다.
+
+저장된 Field Specification은 `configs/schema.yaml`에서 관리한다.
 
 ```yaml
 version: synthetic-invoice-v1
@@ -591,6 +611,8 @@ fields:
 
 업무 필드와 허용오차는 기술 코드가 임의로 결정하지 않는다. Config로 주어진 Schema와 Normalization Rule만 사용한다.
 
+저장된 Field Specification 파일은 선택적으로 `instruction` Key를 가질 수 있다. 그 값은 아래 Prompt Rules의 추가 지시로 전달된다.
+
 Schema 규칙:
 
 - `version`은 필수이며 Run Response와 Artifact에 기록한다.
@@ -603,7 +625,14 @@ Schema 규칙:
 
 Prompt는 `prompts/`에서 중앙 관리하고 모든 추론 CLI에 `--prompt`로 명시한다. 숨은 Default Prompt 경로를 코드에 두지 않는다.
 
-`prompts/extraction-v1.txt`는 다음 단일 Placeholder를 사용한다.
+Prompt Template은 두 개의 Placeholder를 지원한다.
+
+- `{{SCHEMA_FIELDS_JSON}}` — 필수, 정확히 한 번. Field Specification의 Field 이름과 Type을 Key 정렬한 JSON(`{"invoice_no": "string"}`)으로 치환한다. `required`는 넣지 않는다. 모든 Field는 어차피 `null`을 허용하므로, required를 알려주면 문서에 없는 값을 지어내도록 유도할 뿐이다. required는 Evaluation의 `document_accuracy` 계산에만 쓴다.
+- `{{EXTRA_INSTRUCTION}}` — 선택, 최대 한 번. 요청자가 입력한 추가 지시를 담는다. 지시가 없으면 빈 문자열로 치환된다.
+
+추가 지시가 주어졌는데 Template에 `{{EXTRA_INSTRUCTION}}`이 없으면 실행 전에 실패한다. 조용히 버리면 모델이 요청자가 지시한 내용을 보지 못한 채 답하게 된다.
+
+`prompts/extraction-v1.txt`는 지시 자리가 없는 초기 Template이고, `prompts/extraction-v2.txt`가 둘 다 갖는다. v1은 다음 단일 Placeholder를 사용한다.
 
 ```text
 Extract the requested fields from the document image.
@@ -618,7 +647,7 @@ Rules:
 - Return only the JSON object without markdown or explanation.
 ```
 
-`extraction.py`는 `{{SCHEMA_FIELDS_JSON}}`을 Schema의 Field/Type/Required 정보를 Key 정렬한 JSON으로 정확히 한 번 치환하고, 미치환 또는 알 수 없는 Placeholder가 남으면 실행 전에 실패한다. Processor Message는 User Role의 Image 1개와 렌더링된 Prompt Text 1개로 구성하며 이 프로젝트 코드는 System Prompt를 추가하지 않는다. 모델의 Chat Template이 기본 System Prompt를 자체 삽입하는지는 Step 3에서 렌더링 결과로 확인해 기록하고, 확인 전에는 "System Prompt 없음"이라고 표현하지 않는다. `AutoProcessor.apply_chat_template(..., add_generation_prompt=true)`를 사용하고, Decode 시 입력 Token을 제거한 생성 Token만 Raw Response로 보존한다.
+`extraction.py`는 `{{SCHEMA_FIELDS_JSON}}`을 Field 이름과 Type을 Key 정렬한 JSON으로 정확히 한 번 치환하고, 미치환 또는 알 수 없는 Placeholder가 남으면 실행 전에 실패한다. Processor Message는 User Role의 Image 1개와 렌더링된 Prompt Text 1개로 구성하며 이 프로젝트 코드는 System Prompt를 추가하지 않는다. 모델의 Chat Template이 기본 System Prompt를 자체 삽입하는지는 Step 3에서 렌더링 결과로 확인해 기록하고, 확인 전에는 "System Prompt 없음"이라고 표현하지 않는다. `AutoProcessor.apply_chat_template(..., add_generation_prompt=true)`를 사용하고, Decode 시 입력 Token을 제거한 생성 Token만 Raw Response로 보존한다.
 
 - 문서에서 확인 가능한 값만 추출한다.
 - 존재하지 않거나 확인할 수 없는 값은 `null`로 반환한다.
@@ -732,6 +761,8 @@ Rules:
 필드 규칙:
 
 - `contract_version`: 응답 구조 버전. 호환되지 않는 변경 시에만 올린다.
+- `model.schema_version`: 사용된 Field Specification의 식별자. 저장된 파일이면 그 `version`, 요청 입력이면 `request:<hash>`다. 두 결과는 이 값이 같을 때만 비교 가능하다.
+- `model.field_spec_sha256`, `model.field_spec_source`, `model.instruction_provided`: 어떤 명세가 어디서 왔고 추가 지시가 있었는지. 지시 원문은 응답에 담지 않는다.
 - `request_id`: `req-<UUIDv4>` 형식의 호출 단위 식별자. Batch에서는 `document_id`와 함께 기록한다.
 - `source.document_id`: Manifest 기반 호출에서만 값이 있고 Web UI 업로드에서는 `null`이다.
 - `status`: `ok`, `parse_failed`, `schema_validation_failed`, `input_error`, `inference_error` 중 하나.
@@ -758,7 +789,20 @@ Status별 필드 관계:
 | `input_error` | `null` | `null` | `null` | `null` | `null` |
 | `inference_error` | `null` | `null` | `null` | `null` | `null` |
 
-Batch Runner의 `predictions.jsonl`과 `raw_responses.jsonl`은 이 Response에서 필요한 부분을 분리해 기록한다. 같은 정보를 두 형식으로 따로 계산하지 않는다. 상세 레코드 형식은 `13. Run Artifacts and Logging`을 따른다.
+### Multi-page Documents
+
+입력이 PDF면 페이지마다 독립적으로 추출하고 결과를 문서 단위로 병합한다. Schema는 문서를 기술하고 Ground Truth도 문서당 한 건이기 때문이다.
+
+- `source.page_count`: 페이지 수. 이미지 파일은 1이고, 입력이 거부되어 아무것도 디코딩하지 못한 `input_error`에서는 0이다.
+- `pages`: 페이지별 결과 배열. 각 항목은 `page`, `status`, `parsing_success`, `schema_validation_success`, `candidate_fields`, `validation`, `warnings`, `raw_response`, `runtime`, `error`를 가진다. 이미지 입력도 1개짜리 배열을 갖는다.
+- 최상위 `candidate_fields`: 페이지 병합 결과다. Schema Field마다 페이지 순서로 처음 나온 non-null 값을 쓴다. 어떤 페이지도 만들지 않은 Key는 병합 결과에도 없어서 Schema Validation이 누락으로 잡는다. Schema 외 Key도 버리지 않고 유지한다.
+- `field_sources`: 각 값이 몇 페이지에서 왔는지 기록한다. 값이 null이거나 Key가 없으면 `null`이다.
+- 최상위 `raw_response`: 페이지가 1개면 그 페이지의 Raw Response, 2개 이상이면 `null`이다. 여러 Raw Response를 이어붙이면 모델이 낸 응답이 아니게 되므로 `pages[].raw_response`가 정본이다.
+- `prediction.warnings`: 병합된 예측에는 `merged_from_multiple_pages`가 붙는다.
+- 모든 페이지가 `inference_error`면 문서도 `inference_error`, 어떤 페이지도 파싱되지 않으면 `parse_failed`다. 그 외에는 병합 결과의 Schema Validation이 문서 status를 정한다. 한 페이지가 실패해도 나머지 페이지의 값은 살아남는다.
+- `runtime.inference_latency_ms`는 페이지 합, `peak_vram_mb`는 페이지 최댓값이다.
+
+Batch Runner의 `predictions.jsonl`과 `raw_responses.jsonl`은 이 Response에서 필요한 부분을 분리해 기록한다. `raw_responses.jsonl`은 페이지마다 한 줄이며 `page` 필드를 갖는다. 같은 정보를 두 형식으로 따로 계산하지 않는다. 상세 레코드 형식은 `13. Run Artifacts and Logging`을 따른다.
 
 ---
 
@@ -772,7 +816,7 @@ Phase 1 Web UI는 튜닝 없이 문서 업로드 → 추출 결과 확인만 제
 python -m src.cli web \
   --config configs/model-8b.yaml \
   --schema configs/schema.yaml \
-  --prompt prompts/extraction-v1.txt \
+  --prompt prompts/extraction-v2.txt \
   --input-config configs/input.yaml \
   --web-config configs/web.yaml
 ```
@@ -798,8 +842,12 @@ web:
 
 입력:
 
-- 이미지 업로드 (1장, `configs/input.yaml` 제한 적용)
+- **추출할 필드 목록** (필수). 한 줄에 한 필드. 이름만 쓰면 required string이고, `: number`·`: integer`·`: boolean`으로 타입을, `, optional`로 선택 필드를 지정한다. `#`로 시작하는 줄과 빈 줄은 무시한다. 화면은 `--schema`로 준 파일의 필드로 미리 채운다.
+- **추가 지시** (선택). 이 요청에만 적용되는 안내. Prompt Template에 `{{EXTRA_INSTRUCTION}}`이 없으면 입력란을 비활성화한다.
+- 이미지 또는 PDF 업로드 (1건, `configs/input.yaml` 제한 적용)
 - 실행 버튼
+
+필드 목록이 해석되지 않으면 모델을 호출하지 않고 `input_error`(`invalid_field_spec`)를 반환한다. 오류는 줄 번호와 함께 한 번에 모두 보고한다.
 
 출력 (모두 Extraction Response의 필드를 그대로 표시한다):
 
@@ -820,7 +868,7 @@ web:
 - 업로드 이미지와 결과를 `data/`, `artifacts/` 또는 결과 이력에 영구 저장하지 않는다. Gradio 업로드 Temp/Cache는 `temp_dir`에 격리하고 Config의 정리 정책을 적용한다.
 - Flagging/Feedback 저장 기능을 비활성화하고 원본 파일 경로나 업로드 파일을 Output Component로 반환하지 않는다.
 - 인증이 없으므로 Config Validator는 `host=127.0.0.1`, `share=false`만 허용한다. RunPod에서는 SSH Port Forwarding으로 접근하고 Public Port 노출을 금지한다.
-- Prompt, Schema, Generation Config를 화면에서 수정하는 기능을 만들지 않는다.
+- 추출할 필드와 추가 지시만 화면에서 정한다. Prompt Template 자체, Model, Generation Config를 화면에서 수정하는 기능은 만들지 않는다.
 - 개별 요청 실패는 Response의 `status`와 `error`를 화면에 표시하고 프로세스를 유지한다.
 
 ### Phase 2·3 확장 지점
@@ -1052,7 +1100,8 @@ Qwen3_VL_PoC/
 │   └── web.yaml
 │
 ├── prompts/
-│   └── extraction-v1.txt
+│   ├── extraction-v1.txt
+│   └── extraction-v2.txt
 │
 ├── assets/
 │   └── fonts/
@@ -1168,7 +1217,7 @@ CLI `infer`, Web UI Handler, Batch Runner, Phase 3 FastAPI가 공통으로 호�
 - Batch를 순차 실행
 - Response에서 Prediction과 Raw Response를 분리해 즉시 저장
 - Run Snapshot Hash를 확인하고 완료된 `document_id`를 건너뛰는 Resume 및 명시적 실패 재시도 지원
-- 개별 실패가 전체 Run을 중단시키지 않도록 오류 기록
+- 개별 실패가 전체 Run을 중단시키지 않도록 오류 기록. 서비스 함수를 빠져나온 예상 밖 예외도 `inference_error`로 기록하고 계속 진행하며, 예외 타입을 메시지에 남긴다. Prompt/Schema 결함인 `ExtractionError`만 전체를 중단시킨다
 
 초기 구현은 복잡한 DataLoader, Multiprocessing, Queue를 사용하지 않는다.
 
@@ -1493,7 +1542,7 @@ python scripts/generate_synthetic_dataset.py \
 python -m src.cli infer \
   --config configs/model-8b.yaml \
   --schema configs/schema.yaml \
-  --prompt prompts/extraction-v1.txt \
+  --prompt prompts/extraction-v2.txt \
   --input-config configs/input.yaml \
   --image data/synthetic/images/SYN-000001.png
 ```
@@ -1504,7 +1553,7 @@ python -m src.cli infer \
 python -m src.cli web \
   --config configs/model-8b.yaml \
   --schema configs/schema.yaml \
-  --prompt prompts/extraction-v1.txt \
+  --prompt prompts/extraction-v2.txt \
   --input-config configs/input.yaml \
   --web-config configs/web.yaml
 ```
@@ -1521,7 +1570,7 @@ ssh -L 7860:127.0.0.1:7860 <runpod-ssh-target>
 python -m src.cli baseline \
   --config configs/model-8b.yaml \
   --schema configs/schema.yaml \
-  --prompt prompts/extraction-v1.txt \
+  --prompt prompts/extraction-v2.txt \
   --input-config configs/input.yaml \
   --dataset-config configs/dataset.yaml \
   --evaluation-config configs/evaluation.yaml \

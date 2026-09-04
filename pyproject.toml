@@ -12,12 +12,16 @@ requires-python = ">=3.11"
 # pinned per platform in requirements-local.lock.txt and, from Step 3,
 # requirements-runpod.lock.txt (SPEC.md 6).
 #
-# PyYAML  - every config and the schema are YAML (SPEC.md 6).
-# Pillow  - image decoding plus the format, dimension and decode-pixel checks
-#           in the input contract (SPEC.md 8), and synthetic rendering (SPEC.md 4).
+# PyYAML     - every config and the schema are YAML (SPEC.md 6).
+# Pillow     - image decoding plus the format, dimension and decode-pixel checks
+#              in the input contract (SPEC.md 8), and synthetic rendering.
+# pypdfium2  - rasterises PDF pages so scanned documents, which carry no text
+#              layer, reach the model as images (SPEC.md 8). Chosen over
+#              PyMuPDF (AGPL) and pdf2image (needs a poppler install).
 dependencies = [
     "PyYAML>=6.0,<7",
     "Pillow>=10.4,<13",
+    "pypdfium2>=4,<6",
 ]
 
 [project.optional-dependencies]

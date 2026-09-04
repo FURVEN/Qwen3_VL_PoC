@@ -1,6 +1,6 @@
 # Qwen3-VL Document Extraction PoC
 
-Extracts a fixed set of fields from document images with
+Extracts a fixed set of fields from document images and PDFs with
 `Qwen/Qwen3-VL-8B-Instruct` and scores the result against synthetic ground
 truth. `SPEC.md` is the implementation specification; `CLAUDE.md` holds the
 working rules. This README documents what exists and how to run it.
@@ -21,7 +21,7 @@ conditional follow-ups and are not started.
 | 3 | 8B model loading and single inference | Done | **Pending RunPod** |
 | 4 | JSON parsing, schema validation, extraction service | Done | Local CPU tests |
 | 5 | Web UI | Done | Local CPU tests; real model pending RunPod |
-| 6 | Batch baseline and artifacts | Done | Local CPU tests with an inference substitute |
+| 6 | Batch baseline and artifacts | Done | Local CPU tests plus a 100-document dry run with an inference substitute |
 | 7 | Automatic evaluation | Done | Local CPU tests |
 | 8 | 4B config compatibility | Done | Local CPU tests |
 | 9 | Documentation | Done | — |
@@ -44,7 +44,7 @@ tests/       CPU unit tests plus the GPU smoke test
 
 | Module | Responsibility |
 |---|---|
-| `src/config.py` | Load and validate every YAML config, and cross-check them |
+| `src/config.py` | Load and validate every YAML config, cross-check them, and parse field specifications |
 | `src/manifest.py` | The manifest record contract: read, write, validate |
 | `src/privacy_scan.py` | Pattern scan that keeps stray personal data out |
 | `src/model_loader.py` | The only place a model or processor is loaded |
@@ -55,6 +55,7 @@ tests/       CPU unit tests plus the GPU smoke test
 | `src/run_artifacts.py` | Run directories, snapshots, hashes, metadata |
 | `src/evaluation.py` | Metrics, per-field CSV, error list, summary |
 | `src/web_app.py` | The Gradio adapter; the only module importing Gradio |
+| `tests/test_api_drift.py` | Checks the GPU-only tests still match the API |
 | `src/cli.py` | Argument parsing and module composition |
 
 `src/manifest.py` is not in the `SPEC.md` 14 file list. It exists because the
@@ -117,9 +118,12 @@ text.
 The GPU pod is where model weights, inference and the real UI live.
 
 1. Sync the code with `git pull` or VS Code Remote SSH.
-2. Install the GPU stack. `requirements-runpod.lock.txt` does not exist yet; it
-   is produced in Step 3 from a successful install, because the CUDA-matched
-   torch build cannot be chosen from a Windows machine.
+2. Install the GPU stack and pin it. `requirements-runpod.lock.txt` does not
+   exist yet; it is produced here from a successful install, because the
+   CUDA-matched torch build cannot be chosen from a Windows machine. A baseline
+   run on Linux requires this file and will not fall back to the Windows
+   lockfile, because snapshotting the wrong one would record an environment the
+   run never used.
 
 ```bash
 pip install -e ".[gpu,web,dev]"
@@ -148,16 +152,21 @@ Only privacy-scanned synthetic data may be transferred to the pod.
 ### Single image
 
 ```bash
-python -m src.cli infer --config configs/model-8b.yaml --schema configs/schema.yaml --prompt prompts/extraction-v1.txt --input-config configs/input.yaml --image data/synthetic/images/SYN-000001.png
+python -m src.cli infer --config configs/model-8b.yaml --schema configs/schema.yaml --prompt prompts/extraction-v2.txt --input-config configs/input.yaml --image data/synthetic/images/SYN-000001.png
 ```
 
 Prints one extraction response as JSON. Exit code 0 when the status is `ok`, 1
 otherwise, 2 for a configuration or model fault.
 
+Add `--instruction "..."`, or `--instruction @notes.txt`, to send an extra
+instruction with the request. It needs a template with an
+`{{EXTRA_INSTRUCTION}}` slot, and it changes the specification identity, so a
+run with an instruction is not comparable to one without.
+
 ### Batch baseline
 
 ```bash
-python -m src.cli baseline --config configs/model-8b.yaml --schema configs/schema.yaml --prompt prompts/extraction-v1.txt --input-config configs/input.yaml --dataset-config configs/dataset.yaml --evaluation-config configs/evaluation.yaml --manifest data/synthetic/manifest.jsonl --split test
+python -m src.cli baseline --config configs/model-8b.yaml --schema configs/schema.yaml --prompt prompts/extraction-v2.txt --input-config configs/input.yaml --dataset-config configs/dataset.yaml --evaluation-config configs/evaluation.yaml --manifest data/synthetic/manifest.jsonl --split test
 ```
 
 Resume an interrupted run:
@@ -191,8 +200,39 @@ configs have changed.
 ### Web UI
 
 ```bash
-python -m src.cli web --config configs/model-8b.yaml --schema configs/schema.yaml --prompt prompts/extraction-v1.txt --input-config configs/input.yaml --web-config configs/web.yaml
+python -m src.cli web --config configs/model-8b.yaml --schema configs/schema.yaml --prompt prompts/extraction-v2.txt --input-config configs/input.yaml --web-config configs/web.yaml
 ```
+
+The screen has three inputs and its guidance is in Korean:
+
+1. **추출할 필드** — the field list, one per line. This decides what is
+   extracted; the file passed to `--schema` only supplies the starting value.
+2. **추가 지시** — an optional free-text instruction for this request. Enabled
+   only when the prompt template has an `{{EXTRA_INSTRUCTION}}` slot.
+3. **문서** — one image or PDF.
+
+The field list syntax:
+
+```text
+invoice_no              # no type given, so a string
+invoice_date
+total_amount: number    # string, integer, number, boolean
+# lines starting with # are ignored
+```
+
+A field the document does not have comes back as `null`; nothing has to be
+marked optional for that. `required` is never shown to the model, because it
+would only push it to invent a value for something the page lacks. The flag
+still exists in saved specifications, where it decides which fields
+`document_accuracy` counts at evaluation time.
+
+A list that cannot be parsed never reaches the model: every bad line is
+reported with its line number and the request stops at `input_error` with code
+`invalid_field_spec`.
+
+Field names become JSON keys, so they must be lower case letters, digits and
+underscores. Everything else on screen is Korean; `status` and `error.code`
+stay in English because they are contract values, not prose.
 
 The UI has no authentication, so the config validator accepts only host
 `127.0.0.1`, `share: false` and event concurrency 1. Reach a pod-hosted UI by
@@ -216,7 +256,7 @@ extraction.
 Swap one argument; everything else stays identical:
 
 ```bash
-python -m src.cli baseline --config configs/model-4b.yaml --schema configs/schema.yaml --prompt prompts/extraction-v1.txt --input-config configs/input.yaml --dataset-config configs/dataset.yaml --evaluation-config configs/evaluation.yaml --manifest data/synthetic/manifest.jsonl --split test
+python -m src.cli baseline --config configs/model-4b.yaml --schema configs/schema.yaml --prompt prompts/extraction-v2.txt --input-config configs/input.yaml --dataset-config configs/dataset.yaml --evaluation-config configs/evaluation.yaml --manifest data/synthetic/manifest.jsonl --split test
 ```
 
 The two model configs differ only by `model.id`. A comparison run snapshots the
@@ -229,6 +269,23 @@ web UI and the batch runner call it; a Phase 3 FastAPI endpoint will call the
 same function and return the same body. Its arguments are plain Python values —
 `image_bytes`, `filename` and already-loaded config objects — so no framework
 object ever reaches it.
+
+### What gets extracted
+
+A **field specification** decides it, and it comes from one of two places:
+
+- a saved file (`configs/schema.yaml`), used by batch runs and evaluation;
+- what a user typed into the UI, used per request.
+
+Both become the same runtime `FieldSpec`. The prompt is rendered from it and the
+answer is validated against it, so an ad-hoc request is checked for missing
+keys, invented keys and wrong types exactly as a saved one is.
+
+Every specification has an identity, carried in `model.schema_version`: a saved
+file uses its own `version`, a typed one gets `request:<hash>` covering the
+field list, the types, the required flags and the instruction. **Two results are
+comparable only when this value matches.** The instruction text itself is not
+put in the response; only `model.instruction_provided` and the hash.
 
 Per-document failures come back as data, never as exceptions:
 
@@ -243,6 +300,33 @@ Per-document failures come back as data, never as exceptions:
 `candidate_fields` is the model's JSON object, unmodified. The parser never
 coerces a type, invents a missing key or drops an unexpected one, so a schema
 failure can still be analysed and still earns field-level credit at evaluation.
+
+### PDFs and multiple pages
+
+A PDF is rasterised at `input.pdf_render_dpi` and **every page is extracted
+separately**, because scanned documents carry no text layer and the model has to
+read them as images. The page results are then merged into one document-level
+answer, since the schema describes a document and the ground truth has one row
+per document.
+
+| Field | Meaning |
+|---|---|
+| `source.page_count` | Pages in the upload; always 1 for an image file |
+| `pages[]` | Each page's own status, candidate, validation, raw response and runtime |
+| `candidate_fields` | The merge: per schema key, the first non-null value in page order |
+| `field_sources` | Which page each merged value came from |
+| `raw_response` | The single page's answer, or `null` when there are several |
+
+A key no page produced stays absent from the merge, so schema validation still
+reports it missing; keys outside the schema are carried through rather than
+dropped. If one page fails to parse, the other pages' values survive. The
+document fails only when no page parsed at all, or when the merged object does
+not satisfy the schema. A merged prediction carries the
+`merged_from_multiple_pages` warning, and `raw_responses.jsonl` gets one line
+per page.
+
+`input.max_pdf_pages` bounds how much work one upload can create; each rendered
+page is checked against the same dimension and decode-pixel limits as an image.
 
 Callers that fail before the service function can run — a manifest path that
 does not exist, a hash mismatch, an empty upload — must use
@@ -337,6 +421,7 @@ Ranges live in `pyproject.toml`; exact versions live in the lockfiles.
 |---|---|
 | PyYAML | Every config and the schema are YAML |
 | Pillow | Image decode and validation; synthetic document rendering |
+| pypdfium2 | Rasterises PDF pages; scanned documents have no text layer |
 | pytest | Unit tests and the GPU marker |
 | gradio | The Phase 1 web UI, confined to `src/web_app.py` |
 | transformers, torch, torchvision, accelerate | GPU inference, RunPod only |
@@ -351,10 +436,26 @@ licence is stored beside it.
 
 ## Privacy
 
-Only fully synthetic data is used. Real customer, employee or supplier
-documents must not enter this repository, the web UI or RunPod, including
-masked or pseudonymised copies. `data/synthetic/` and `artifacts/` are never
-committed. The authoritative rules are in `SPEC.md` 4 and `CLAUDE.md`.
+The dataset, the manifest, batch runs, artifacts and git hold **only synthetic
+data**. Real customer, employee or supplier documents must never enter them,
+including masked or pseudonymised copies. `data/synthetic/` and `artifacts/`
+are never committed.
+
+**Single uploads through the web UI are the one exception**: real business
+documents may be processed there. Two things follow from that.
+
+- The upload is sent to whatever machine runs the model. With no local GPU that
+  machine is the RunPod pod, so only upload documents you are cleared to send
+  there. "It is only local testing" is not true unless the model is genuinely
+  running locally.
+- Nothing is kept. Uploads and results are never written to `data/`,
+  `artifacts/` or any history, and the log line carries only a request id, an
+  extension, a byte count, a duration and a status. Gradio does stage uploads on
+  disk before a handler sees them; those are confined to `.runtime/gradio-temp`
+  with a retention policy.
+
+An uploaded document must never be copied into the synthetic dataset or used as
+ground truth. The authoritative rules are in `SPEC.md` 4 and `CLAUDE.md`.
 
 ## Known limitations
 
@@ -370,8 +471,18 @@ committed. The authoritative rules are in `SPEC.md` 4 and `CLAUDE.md`.
   tripping the `account_candidate` privacy rule, which treats any 10-to-16-digit
   run as a possible account number.
 - The privacy scan is a mistake-catcher, not a legal anonymity test.
+- Batch runs read the field list from `--schema`, not from the UI, because
+  ground truth is keyed to a fixed field set. Only the UI decides fields per
+  request.
 - Batch inference is sequential and single-process by design.
-- PDFs and multi-page documents are out of scope.
+- An exception that escapes the service function is recorded as
+  `inference_error` and the batch continues. A fault that hits every
+  document therefore shows up as 100 identical errors, not a crash.
+- PDF pages are merged with a first-non-null rule. A document that repeats a
+  field with different values on different pages keeps the earliest one; the
+  others are visible in `pages[]` but not in the merge.
+- The synthetic dataset is images only. PDF handling is exercised by tests
+  and by uploads, not by the generator.
 
 ## Open questions
 

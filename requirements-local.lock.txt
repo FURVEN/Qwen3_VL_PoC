@@ -1,20 +1,20 @@
 # Windows local development lockfile (SPEC.md 3, 6).
 #
 # Scope: every CPU test in the suite, including the Gradio web UI handler tests
-# from Step 5. It never downloads model weights and never needs CUDA.
-# Verified on Windows 11 with CPython 3.14.7 on 2026-09-02 by installing this
-# exact set into a clean virtualenv and running `pytest -q`.
+# and PDF page rendering. It never downloads model weights and never needs CUDA.
+# Verified on Windows 11 with CPython 3.14.7 by installing this exact set into a
+# clean virtualenv and running `pytest -q`.
 #
 # Not included: torch, torchvision, transformers and accelerate. Those are
-# GPU-only and are pinned separately in requirements-runpod.lock.txt from
-# Step 3. Never mix the two files.
+# GPU-only and are pinned separately in requirements-runpod.lock.txt. The two
+# files are never mixed; a baseline run requires the one for its platform.
 #
 # Install with:
 #   python -m venv .venv
 #   .venv\Scripts\python.exe -m pip install -r requirements-local.lock.txt
 #
-# Direct dependencies: pillow, PyYAML, pytest, gradio. Everything else is
-# transitive and pinned so the environment is reproducible.
+# Direct dependencies: pillow, PyYAML, pypdfium2, pytest, gradio. Everything
+# else is transitive and pinned so the environment is reproducible.
 
 annotated-doc==0.0.5
 annotated-types==0.8.0
@@ -52,6 +52,7 @@ pydantic==2.13.5
 pydantic_core==2.46.5
 pydub==0.25.1
 Pygments==2.21.0
+pypdfium2==5.13.0
 pytest==9.1.1
 python-dateutil==2.9.0.post0
 python-multipart==0.0.32

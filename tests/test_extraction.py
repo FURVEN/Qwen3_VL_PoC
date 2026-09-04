@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import io
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -36,13 +37,16 @@ GOOD_FIELDS = {
 
 
 @pytest.fixture(scope="module")
-def schema() -> config.SchemaConfig:
-    return config.load_schema_config(REPO_ROOT / "configs" / "schema.yaml")
+def field_spec() -> config.FieldSpec:
+    """The saved schema in its runtime form: the same shape the UI builds."""
+    return config.load_schema_config(
+        REPO_ROOT / "configs" / "schema.yaml"
+    ).to_field_spec()
 
 
 @pytest.fixture(scope="module")
 def prompt() -> config.PromptFile:
-    return config.load_prompt(REPO_ROOT / "prompts" / "extraction-v1.txt")
+    return config.load_prompt(REPO_ROOT / "prompts" / "extraction-v2.txt")
 
 
 @pytest.fixture(scope="module")
@@ -100,12 +104,12 @@ def failing_responder(message: str) -> Any:
     return _run
 
 
-def extract(bundle, schema, prompt, input_config, raw=None, **overrides):
+def extract(bundle, field_spec, prompt, input_config, raw=None, **overrides):
     kwargs: dict[str, Any] = {
         "image_bytes": png_bytes(),
         "filename": "SYN-000001.png",
         "bundle": bundle,
-        "schema": schema,
+        "field_spec": field_spec,
         "prompt": prompt,
         "input_config": input_config,
         "document_id": "SYN-000001",
@@ -118,30 +122,75 @@ def extract(bundle, schema, prompt, input_config, raw=None, **overrides):
 # --- Prompt rendering ------------------------------------------------------
 
 
-def test_the_placeholder_is_replaced_with_the_sorted_schema(
-    prompt: config.PromptFile, schema: config.SchemaConfig
+def test_required_is_not_shown_to_the_model(
+    prompt: config.PromptFile, field_spec: config.FieldSpec
 ) -> None:
-    rendered = extraction.render_prompt(prompt, schema)
+    """It would push the model to invent a value the page does not have."""
+    rendered = extraction.render_prompt(prompt, field_spec)
+
+    assert "required" not in rendered
+
+
+def test_marking_a_field_optional_does_not_change_the_prompt(
+    prompt: config.PromptFile,
+) -> None:
+    """So a user never has to think about it when listing fields."""
+    plain = config.parse_field_spec("invoice_no\nnote")
+    marked = config.parse_field_spec("invoice_no\nnote: string, optional")
+
+    assert extraction.render_prompt(prompt, plain) == extraction.render_prompt(
+        prompt, marked
+    )
+
+
+def test_a_field_without_a_type_is_a_string(prompt: config.PromptFile) -> None:
+    spec = config.parse_field_spec("invoice_no\nsupplier")
+
+    assert [field.type for field in spec.fields] == ["string", "string"]
+    assert json.loads(extraction.schema_fields_json(spec)) == {
+        "invoice_no": "string",
+        "supplier": "string",
+    }
+
+
+def test_a_required_field_may_still_come_back_null(
+    bundle, field_spec, prompt, input_config
+) -> None:
+    """Nothing has to be marked optional for a blank value to be accepted."""
+    blanks = {name: None for name in field_spec.field_names}
+
+    response = extract(bundle, field_spec, prompt, input_config, raw=json.dumps(blanks))
+
+    assert response["status"] == extraction.STATUS_OK
+    assert response["prediction"]["fields"] == blanks
+
+
+def test_the_placeholder_is_replaced_with_the_sorted_schema(
+    prompt: config.PromptFile, field_spec: config.FieldSpec
+) -> None:
+    rendered = extraction.render_prompt(prompt, field_spec)
 
     assert config.PROMPT_PLACEHOLDER not in rendered
-    payload = json.loads(extraction.schema_fields_json(schema))
-    assert list(payload) == sorted(schema.field_names)
-    assert payload["total_amount"] == {"type": "integer", "required": True}
+    payload = json.loads(extraction.schema_fields_json(field_spec))
+    assert list(payload) == sorted(field_spec.field_names)
+    assert payload["total_amount"] == "integer"
 
 
 def test_a_prompt_without_the_placeholder_stops_the_run(
-    tmp_path: Path, schema: config.SchemaConfig
+    tmp_path: Path, field_spec: config.FieldSpec
 ) -> None:
     path = tmp_path / "broken-v1.txt"
     path.write_text("Extract the fields.\n", encoding="utf-8")
-    broken = config.PromptFile(path=path, version="broken-v1", sha256="x", text=path.read_text())
+    broken = config.PromptFile(
+        path=path, version="broken-v1", sha256="x", text=path.read_text(encoding="utf-8")
+    )
 
     with pytest.raises(extraction.ExtractionError, match="exactly once"):
-        extraction.render_prompt(broken, schema)
+        extraction.render_prompt(broken, field_spec)
 
 
 def test_an_unresolved_placeholder_stops_the_run(
-    tmp_path: Path, schema: config.SchemaConfig
+    tmp_path: Path, field_spec: config.FieldSpec
 ) -> None:
     text = f"{config.PROMPT_PLACEHOLDER} and {{{{DOCUMENT_TYPE}}}}"
     path = tmp_path / "broken-v1.txt"
@@ -149,14 +198,14 @@ def test_an_unresolved_placeholder_stops_the_run(
     broken = config.PromptFile(path=path, version="broken-v1", sha256="x", text=text)
 
     with pytest.raises(extraction.ExtractionError, match="unresolved placeholder"):
-        extraction.render_prompt(broken, schema)
+        extraction.render_prompt(broken, field_spec)
 
 
 # --- Status: ok ------------------------------------------------------------
 
 
-def test_a_clean_answer_produces_a_prediction(bundle, schema, prompt, input_config) -> None:
-    response = extract(bundle, schema, prompt, input_config)
+def test_a_clean_answer_produces_a_prediction(bundle, field_spec, prompt, input_config) -> None:
+    response = extract(bundle, field_spec, prompt, input_config)
 
     assert response["status"] == extraction.STATUS_OK
     assert response["error"] is None
@@ -168,31 +217,33 @@ def test_a_clean_answer_produces_a_prediction(bundle, schema, prompt, input_conf
     assert response["prediction"]["document_type"] == "synthetic_invoice"
 
 
-def test_prediction_fields_follow_schema_order(bundle, schema, prompt, input_config) -> None:
+def test_prediction_fields_follow_schema_order(bundle, field_spec, prompt, input_config) -> None:
     shuffled = dict(reversed(list(GOOD_FIELDS.items())))
-    response = extract(bundle, schema, prompt, input_config, raw=json.dumps(shuffled))
+    response = extract(bundle, field_spec, prompt, input_config, raw=json.dumps(shuffled))
 
-    assert list(response["prediction"]["fields"]) == list(schema.field_names)
+    assert list(response["prediction"]["fields"]) == list(field_spec.field_names)
 
 
-def test_cleanup_warnings_reach_the_prediction(bundle, schema, prompt, input_config) -> None:
+def test_cleanup_warnings_reach_the_prediction(bundle, field_spec, prompt, input_config) -> None:
     raw = f"```json\n{json.dumps(GOOD_FIELDS)}\n```"
-    response = extract(bundle, schema, prompt, input_config, raw=raw)
+    response = extract(bundle, field_spec, prompt, input_config, raw=raw)
 
     assert response["prediction"]["warnings"] == ["markdown_fence_removed"]
 
 
-def test_the_response_carries_the_model_identity(bundle, schema, prompt, input_config) -> None:
-    response = extract(bundle, schema, prompt, input_config)
+def test_the_response_carries_the_model_identity(bundle, field_spec, prompt, input_config) -> None:
+    response = extract(bundle, field_spec, prompt, input_config)
 
     assert response["model"]["model_id"] == "Qwen/Qwen3-VL-8B-Instruct"
-    assert response["model"]["prompt_version"] == "extraction-v1"
+    assert response["model"]["prompt_version"] == "extraction-v2"
     assert response["model"]["schema_version"] == "synthetic-invoice-v1"
+    assert response["model"]["field_spec_source"] == "file:schema.yaml"
+    assert response["model"]["instruction_provided"] is False
     assert response["model"]["cpu_or_disk_offload"] is False
 
 
-def test_runtime_is_recorded(bundle, schema, prompt, input_config) -> None:
-    response = extract(bundle, schema, prompt, input_config)
+def test_runtime_is_recorded(bundle, field_spec, prompt, input_config) -> None:
+    response = extract(bundle, field_spec, prompt, input_config)
 
     assert response["runtime"]["inference_latency_ms"] == 1234
     assert response["runtime"]["peak_vram_mb"] == 17920
@@ -202,8 +253,8 @@ def test_runtime_is_recorded(bundle, schema, prompt, input_config) -> None:
 # --- Status: parse_failed --------------------------------------------------
 
 
-def test_unparseable_output_keeps_the_raw_response(bundle, schema, prompt, input_config) -> None:
-    response = extract(bundle, schema, prompt, input_config, raw="I cannot read it.")
+def test_unparseable_output_keeps_the_raw_response(bundle, field_spec, prompt, input_config) -> None:
+    response = extract(bundle, field_spec, prompt, input_config, raw="I cannot read it.")
 
     assert response["status"] == extraction.STATUS_PARSE_FAILED
     assert response["parsing_success"] is False
@@ -217,10 +268,10 @@ def test_unparseable_output_keeps_the_raw_response(bundle, schema, prompt, input
 
 
 def test_a_wrong_type_keeps_the_candidate_and_drops_the_prediction(
-    bundle, schema, prompt, input_config
+    bundle, field_spec, prompt, input_config
 ) -> None:
     raw = json.dumps(GOOD_FIELDS | {"total_amount": "120,000"})
-    response = extract(bundle, schema, prompt, input_config, raw=raw)
+    response = extract(bundle, field_spec, prompt, input_config, raw=raw)
 
     assert response["status"] == extraction.STATUS_SCHEMA_VALIDATION_FAILED
     assert response["parsing_success"] is True
@@ -230,17 +281,17 @@ def test_a_wrong_type_keeps_the_candidate_and_drops_the_prediction(
     assert response["validation"]["type_errors"][0]["field"] == "total_amount"
 
 
-def test_a_missing_key_fails_validation(bundle, schema, prompt, input_config) -> None:
+def test_a_missing_key_fails_validation(bundle, field_spec, prompt, input_config) -> None:
     raw = json.dumps({k: v for k, v in GOOD_FIELDS.items() if k != "currency"})
-    response = extract(bundle, schema, prompt, input_config, raw=raw)
+    response = extract(bundle, field_spec, prompt, input_config, raw=raw)
 
     assert response["status"] == extraction.STATUS_SCHEMA_VALIDATION_FAILED
     assert response["validation"]["missing_fields"] == ["currency"]
 
 
-def test_an_invented_key_fails_validation(bundle, schema, prompt, input_config) -> None:
+def test_an_invented_key_fails_validation(bundle, field_spec, prompt, input_config) -> None:
     raw = json.dumps(GOOD_FIELDS | {"vat": 10})
-    response = extract(bundle, schema, prompt, input_config, raw=raw)
+    response = extract(bundle, field_spec, prompt, input_config, raw=raw)
 
     assert response["validation"]["unexpected_fields"] == ["vat"]
     assert response["candidate_fields"]["vat"] == 10
@@ -249,12 +300,12 @@ def test_an_invented_key_fails_validation(bundle, schema, prompt, input_config) 
 # --- Status: inference_error -----------------------------------------------
 
 
-def test_a_generation_failure_becomes_a_response(bundle, schema, prompt, input_config) -> None:
+def test_a_generation_failure_becomes_a_response(bundle, field_spec, prompt, input_config) -> None:
     response = extraction.extract_document(
         image_bytes=png_bytes(),
         filename="SYN-000001.png",
         bundle=bundle,
-        schema=schema,
+        field_spec=field_spec,
         prompt=prompt,
         input_config=input_config,
         run_inference_fn=failing_responder("CUDA out of memory"),
@@ -270,77 +321,67 @@ def test_a_generation_failure_becomes_a_response(bundle, schema, prompt, input_c
 # --- Status: input_error ---------------------------------------------------
 
 
-def test_an_unsupported_extension_is_rejected(bundle, schema, prompt, input_config) -> None:
-    response = extract(bundle, schema, prompt, input_config, filename="scan.pdf")
+def test_an_unsupported_extension_is_rejected(bundle, field_spec, prompt, input_config) -> None:
+    response = extract(bundle, field_spec, prompt, input_config, filename="scan.tiff")
 
     assert response["status"] == extraction.STATUS_INPUT_ERROR
     assert response["error"]["code"] == "unsupported_extension"
     assert response["runtime"] is None
 
 
-def test_an_empty_file_is_rejected(bundle, schema, prompt, input_config) -> None:
-    response = extract(bundle, schema, prompt, input_config, image_bytes=b"")
+def test_an_empty_file_is_rejected(bundle, field_spec, prompt, input_config) -> None:
+    response = extract(bundle, field_spec, prompt, input_config, image_bytes=b"")
 
     assert response["error"]["code"] == "empty_file"
 
 
-def test_a_file_over_the_size_limit_is_rejected(bundle, schema, prompt, input_config) -> None:
+def test_a_file_over_the_size_limit_is_rejected(bundle, field_spec, prompt, input_config) -> None:
     oversized = b"\x89PNG\r\n\x1a\n" + b"0" * input_config.max_file_bytes
 
-    response = extract(bundle, schema, prompt, input_config, image_bytes=oversized)
+    response = extract(bundle, field_spec, prompt, input_config, image_bytes=oversized)
 
     assert response["error"]["code"] == "file_too_large"
 
 
-def test_a_renamed_file_is_rejected(bundle, schema, prompt, input_config) -> None:
+def test_a_renamed_file_is_rejected(bundle, field_spec, prompt, input_config) -> None:
     """The extension is not trusted; the real container format is checked."""
     buffer = io.BytesIO()
     Image.new("RGB", (32, 32), "white").save(buffer, format="JPEG")
 
     response = extract(
-        bundle, schema, prompt, input_config,
+        bundle, field_spec, prompt, input_config,
         image_bytes=buffer.getvalue(), filename="actually-a-jpeg.png",
     )
 
     assert response["error"]["code"] == "format_mismatch"
 
 
-def test_a_non_image_is_rejected(bundle, schema, prompt, input_config) -> None:
+def test_a_non_image_is_rejected(bundle, field_spec, prompt, input_config) -> None:
     response = extract(
-        bundle, schema, prompt, input_config, image_bytes=b"not an image at all"
+        bundle, field_spec, prompt, input_config, image_bytes=b"not an image at all"
     )
 
     assert response["error"]["code"] == "unreadable_image"
 
 
 def test_an_oversized_image_is_rejected_before_decoding(
-    bundle, schema, prompt, input_config
+    bundle, field_spec, prompt, input_config
 ) -> None:
-    narrow = config.InputConfig(
-        path=input_config.path,
-        version=input_config.version,
-        allowed_extensions=input_config.allowed_extensions,
-        max_file_mb=input_config.max_file_mb,
-        max_width=32,
-        max_height=32,
-        max_decode_pixels=input_config.max_decode_pixels,
-        verify_actual_format=True,
-        apply_exif_orientation=True,
-    )
+    narrow = replace(input_config, max_width=32, max_height=32)
 
-    response = extract(bundle, schema, prompt, input_config=narrow)
+    response = extract(bundle, field_spec, prompt, input_config=narrow)
 
     assert response["error"]["code"] == "image_too_large"
 
 
-def test_input_error_response_matches_the_contract(bundle, schema, prompt) -> None:
+def test_input_error_response_matches_the_contract(bundle, field_spec, prompt) -> None:
     response = extraction.input_error_response(
         filename="missing.png",
         code="unreadable_file",
         message="the file could not be read",
         bundle=bundle,
         prompt=prompt,
-        schema=schema,
+        field_spec=field_spec,
         document_id="SYN-000009",
     )
 
@@ -350,6 +391,23 @@ def test_input_error_response_matches_the_contract(bundle, schema, prompt) -> No
     assert response["prediction"] is None
     assert response["model"]["model_id"] == "Qwen/Qwen3-VL-8B-Instruct"
     assert response["request_id"].startswith("req-")
+
+
+def test_unexpected_error_response_matches_the_contract(bundle, field_spec, prompt) -> None:
+    response = extraction.unexpected_error_response(
+        filename="SYN-000001.png",
+        exception=RuntimeError("boom"),
+        bundle=bundle,
+        prompt=prompt,
+        field_spec=field_spec,
+        document_id="SYN-000001",
+    )
+
+    assert response["status"] == extraction.STATUS_INFERENCE_ERROR
+    assert response["error"]["code"] == "unexpected_error"
+    assert response["error"]["message"] == "RuntimeError: boom"
+    assert response["prediction"] is None
+    assert json.loads(json.dumps(response)) == response
 
 
 # --- Contract shape --------------------------------------------------------
@@ -367,6 +425,8 @@ CONTRACT_KEYS = {
     "validation",
     "prediction",
     "raw_response",
+    "pages",
+    "field_sources",
     "model",
     "runtime",
 }
@@ -381,9 +441,9 @@ CONTRACT_KEYS = {
     ],
 )
 def test_every_response_has_the_full_key_set(
-    bundle, schema, prompt, input_config, raw: str, expected_status: str
+    bundle, field_spec, prompt, input_config, raw: str, expected_status: str
 ) -> None:
-    response = extract(bundle, schema, prompt, input_config, raw=raw)
+    response = extract(bundle, field_spec, prompt, input_config, raw=raw)
 
     assert set(response) == CONTRACT_KEYS
     assert response["status"] == expected_status
@@ -393,36 +453,36 @@ def test_every_response_has_the_full_key_set(
     "raw", [json.dumps(GOOD_FIELDS), "no json", json.dumps(GOOD_FIELDS | {"vat": 1})]
 )
 def test_every_response_is_json_serialisable(
-    bundle, schema, prompt, input_config, raw: str
+    bundle, field_spec, prompt, input_config, raw: str
 ) -> None:
     """Phase 3 returns this straight over HTTP, so it must serialise as is."""
-    response = extract(bundle, schema, prompt, input_config, raw=raw)
+    response = extract(bundle, field_spec, prompt, input_config, raw=raw)
 
     assert json.loads(json.dumps(response)) == response
 
 
-def test_the_contract_version_is_reported(bundle, schema, prompt, input_config) -> None:
-    assert extract(bundle, schema, prompt, input_config)["contract_version"] == "1"
+def test_the_contract_version_is_reported(bundle, field_spec, prompt, input_config) -> None:
+    assert extract(bundle, field_spec, prompt, input_config)["contract_version"] == "1"
 
 
-def test_request_ids_are_unique(bundle, schema, prompt, input_config) -> None:
-    first = extract(bundle, schema, prompt, input_config)["request_id"]
-    second = extract(bundle, schema, prompt, input_config)["request_id"]
+def test_request_ids_are_unique(bundle, field_spec, prompt, input_config) -> None:
+    first = extract(bundle, field_spec, prompt, input_config)["request_id"]
+    second = extract(bundle, field_spec, prompt, input_config)["request_id"]
 
     assert first != second
 
 
-def test_an_explicit_request_id_is_kept(bundle, schema, prompt, input_config) -> None:
-    response = extract(bundle, schema, prompt, input_config, request_id="req-fixed")
+def test_an_explicit_request_id_is_kept(bundle, field_spec, prompt, input_config) -> None:
+    response = extract(bundle, field_spec, prompt, input_config, request_id="req-fixed")
 
     assert response["request_id"] == "req-fixed"
 
 
 def test_an_upload_without_a_document_id_reports_null(
-    bundle, schema, prompt, input_config
+    bundle, field_spec, prompt, input_config
 ) -> None:
     """Web uploads have no manifest id (SPEC.md 10)."""
-    response = extract(bundle, schema, prompt, input_config, document_id=None)
+    response = extract(bundle, field_spec, prompt, input_config, document_id=None)
 
     assert response["source"]["document_id"] is None
     assert response["prediction"]["document_id"] is None
@@ -451,3 +511,263 @@ def test_a_decoded_image_is_always_rgb(input_config: config.InputConfig) -> None
     image = extraction.validate_and_decode_image(buffer.getvalue(), "grey.png", input_config)
 
     assert image.mode == "RGB"
+
+
+# --- PDF input (SPEC.md 8) -------------------------------------------------
+
+
+def pdf_bytes(pages: int = 2, size: tuple[int, int] = (300, 400)) -> bytes:
+    """A synthetic multi-page PDF. No real document is ever used in a test."""
+    images = [
+        Image.new("RGB", size, (250 - index * 10, 250, 250)) for index in range(pages)
+    ]
+    buffer = io.BytesIO()
+    images[0].save(
+        buffer, format="PDF", save_all=True, append_images=images[1:], resolution=72.0
+    )
+    return buffer.getvalue()
+
+
+def paged_responder(answers: list[str]) -> Any:
+    """Answer differently per page, in order."""
+    state = {"index": 0}
+
+    def _run(bundle: Any, image: Any, prompt_text: str) -> InferenceResult:
+        raw = answers[min(state["index"], len(answers) - 1)]
+        state["index"] += 1
+        return InferenceResult(raw, 1000 + state["index"], 100 + state["index"], 200)
+
+    return _run
+
+
+def test_a_pdf_is_accepted(input_config: config.InputConfig) -> None:
+    pages = extraction.decode_pages(pdf_bytes(2), "invoice.pdf", input_config)
+
+    assert len(pages) == 2
+    assert all(page.mode == "RGB" for page in pages)
+
+
+def test_pdf_pages_are_rendered_at_the_configured_dpi(
+    input_config: config.InputConfig,
+) -> None:
+    """72pt wide at 150 dpi is about 625px; the exact value is pdfium's."""
+    pages = extraction.decode_pages(pdf_bytes(1, (300, 400)), "a.pdf", input_config)
+
+    width, height = pages[0].size
+    assert width > 300 and height > 400
+    assert abs(width / height - 300 / 400) < 0.05
+
+
+def test_each_pdf_page_is_sent_to_the_model_separately(
+    bundle, field_spec, prompt, input_config
+) -> None:
+    answers = [json.dumps(GOOD_FIELDS), json.dumps(GOOD_FIELDS)]
+    response = extraction.extract_document(
+        image_bytes=pdf_bytes(2),
+        filename="invoice.pdf",
+        bundle=bundle,
+        field_spec=field_spec,
+        prompt=prompt,
+        input_config=input_config,
+        run_inference_fn=paged_responder(answers),
+    )
+
+    assert response["source"]["page_count"] == 2
+    assert [page["page"] for page in response["pages"]] == [1, 2]
+    assert all(page["status"] == "ok" for page in response["pages"])
+
+
+def test_fields_from_later_pages_are_merged_in(
+    bundle, field_spec, prompt, input_config
+) -> None:
+    """A header on page 1 and a note on page 2 make one document."""
+    first = json.dumps(GOOD_FIELDS)
+    second = json.dumps(
+        {key: None for key in GOOD_FIELDS} | {"reference_note": "TEST-NOTE-0042"}
+    )
+    response = extraction.extract_document(
+        image_bytes=pdf_bytes(2),
+        filename="invoice.pdf",
+        bundle=bundle,
+        field_spec=field_spec,
+        prompt=prompt,
+        input_config=input_config,
+        run_inference_fn=paged_responder([first, second]),
+    )
+
+    assert response["status"] == extraction.STATUS_OK
+    assert response["candidate_fields"]["invoice_no"] == "TEST-2026-0001"
+    assert response["candidate_fields"]["reference_note"] == "TEST-NOTE-0042"
+    assert response["field_sources"]["invoice_no"] == 1
+    assert response["field_sources"]["reference_note"] == 2
+
+
+def test_a_merged_prediction_says_so(bundle, field_spec, prompt, input_config) -> None:
+    response = extraction.extract_document(
+        image_bytes=pdf_bytes(2),
+        filename="invoice.pdf",
+        bundle=bundle,
+        field_spec=field_spec,
+        prompt=prompt,
+        input_config=input_config,
+        run_inference_fn=paged_responder([json.dumps(GOOD_FIELDS)] * 2),
+    )
+
+    assert extraction.WARNING_MERGED_FROM_PAGES in response["prediction"]["warnings"]
+
+
+def test_a_multi_page_document_has_no_single_raw_response(
+    bundle, field_spec, prompt, input_config
+) -> None:
+    """Each page's raw answer lives on that page, not concatenated."""
+    response = extraction.extract_document(
+        image_bytes=pdf_bytes(2),
+        filename="invoice.pdf",
+        bundle=bundle,
+        field_spec=field_spec,
+        prompt=prompt,
+        input_config=input_config,
+        run_inference_fn=paged_responder([json.dumps(GOOD_FIELDS)] * 2),
+    )
+
+    assert response["raw_response"] is None
+    assert all(page["raw_response"] for page in response["pages"])
+
+
+def test_a_single_page_pdf_behaves_like_an_image(
+    bundle, field_spec, prompt, input_config
+) -> None:
+    response = extraction.extract_document(
+        image_bytes=pdf_bytes(1),
+        filename="invoice.pdf",
+        bundle=bundle,
+        field_spec=field_spec,
+        prompt=prompt,
+        input_config=input_config,
+        run_inference_fn=paged_responder([json.dumps(GOOD_FIELDS)]),
+    )
+
+    assert response["source"]["page_count"] == 1
+    assert response["raw_response"] == json.dumps(GOOD_FIELDS)
+    assert response["prediction"]["warnings"] == []
+
+
+def test_one_unreadable_page_does_not_lose_the_others(
+    bundle, field_spec, prompt, input_config
+) -> None:
+    response = extraction.extract_document(
+        image_bytes=pdf_bytes(2),
+        filename="invoice.pdf",
+        bundle=bundle,
+        field_spec=field_spec,
+        prompt=prompt,
+        input_config=input_config,
+        run_inference_fn=paged_responder(["I cannot read this page.", json.dumps(GOOD_FIELDS)]),
+    )
+
+    assert response["status"] == extraction.STATUS_OK
+    assert response["pages"][0]["status"] == extraction.STATUS_PARSE_FAILED
+    assert response["pages"][1]["status"] == extraction.STATUS_OK
+    assert response["candidate_fields"] == GOOD_FIELDS
+
+
+def test_a_pdf_where_no_page_parses_fails(bundle, field_spec, prompt, input_config) -> None:
+    response = extraction.extract_document(
+        image_bytes=pdf_bytes(2),
+        filename="invoice.pdf",
+        bundle=bundle,
+        field_spec=field_spec,
+        prompt=prompt,
+        input_config=input_config,
+        run_inference_fn=paged_responder(["no json", "still no json"]),
+    )
+
+    assert response["status"] == extraction.STATUS_PARSE_FAILED
+    assert response["candidate_fields"] is None
+    assert response["prediction"] is None
+
+
+def test_too_many_pages_is_rejected(bundle, field_spec, prompt, input_config) -> None:
+    narrow = replace(input_config, max_pdf_pages=1)
+
+    response = extraction.extract_document(
+        image_bytes=pdf_bytes(3),
+        filename="invoice.pdf",
+        bundle=bundle,
+        field_spec=field_spec,
+        prompt=prompt,
+        input_config=narrow,
+        run_inference_fn=responder(json.dumps(GOOD_FIELDS)),
+    )
+
+    assert response["status"] == extraction.STATUS_INPUT_ERROR
+    assert response["error"]["code"] == "too_many_pages"
+
+
+def test_a_png_renamed_to_pdf_is_rejected(bundle, field_spec, prompt, input_config) -> None:
+    response = extract(
+        bundle, field_spec, prompt, input_config,
+        image_bytes=png_bytes(), filename="actually-a-png.pdf",
+    )
+
+    assert response["error"]["code"] == "format_mismatch"
+
+
+def test_a_corrupt_pdf_is_rejected(bundle, field_spec, prompt, input_config) -> None:
+    response = extract(
+        bundle, field_spec, prompt, input_config,
+        image_bytes=b"%PDF-1.6\nnot really a pdf", filename="broken.pdf",
+    )
+
+    assert response["error"]["code"] == "unreadable_pdf"
+
+
+# --- Page merging (pure) ---------------------------------------------------
+
+
+def test_the_first_non_null_value_wins(field_spec: config.FieldSpec) -> None:
+    merged, sources = extraction.merge_page_candidates(
+        [
+            {"invoice_no": None, "supplier": "FROM-PAGE-1"},
+            {"invoice_no": "FROM-PAGE-2", "supplier": "FROM-PAGE-2"},
+        ],
+        field_spec,
+    )
+
+    assert merged["invoice_no"] == "FROM-PAGE-2"
+    assert merged["supplier"] == "FROM-PAGE-1"
+    assert sources == {"invoice_no": 2, "supplier": 1}
+
+
+def test_a_field_null_on_every_page_stays_null(field_spec: config.FieldSpec) -> None:
+    merged, sources = extraction.merge_page_candidates(
+        [{"invoice_no": None}, {"invoice_no": None}], field_spec
+    )
+
+    assert merged["invoice_no"] is None
+    assert sources["invoice_no"] is None
+
+
+def test_a_key_no_page_produced_stays_absent(field_spec: config.FieldSpec) -> None:
+    """So schema validation still reports it as missing."""
+    merged, _ = extraction.merge_page_candidates([{"invoice_no": "X"}], field_spec)
+
+    assert "currency" not in merged
+
+
+def test_unexpected_keys_survive_the_merge(field_spec: config.FieldSpec) -> None:
+    """Dropping them would hide what the model invented."""
+    merged, sources = extraction.merge_page_candidates(
+        [{"invoice_no": "X"}, {"vat_amount": 100}], field_spec
+    )
+
+    assert merged["vat_amount"] == 100
+    assert sources["vat_amount"] == 2
+
+
+def test_no_candidate_at_all_merges_to_nothing(field_spec: config.FieldSpec) -> None:
+    """An all-null object would validate and look like a real extraction."""
+    merged, sources = extraction.merge_page_candidates([None, None], field_spec)
+
+    assert merged is None
+    assert sources == {}

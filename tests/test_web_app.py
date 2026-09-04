@@ -15,10 +15,12 @@ import time
 from pathlib import Path
 from typing import Any
 
+import gradio as gr
 import pytest
 from PIL import Image
 
 from src import config, extraction, model_loader, web_app
+from src.inference import InferenceResult
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -36,13 +38,16 @@ GOOD_FIELDS = {
 
 
 @pytest.fixture(scope="module")
-def schema() -> config.SchemaConfig:
-    return config.load_schema_config(REPO_ROOT / "configs" / "schema.yaml")
+def field_spec() -> config.FieldSpec:
+    """The saved schema in its runtime form: the same shape the UI builds."""
+    return config.load_schema_config(
+        REPO_ROOT / "configs" / "schema.yaml"
+    ).to_field_spec()
 
 
 @pytest.fixture(scope="module")
 def prompt() -> config.PromptFile:
-    return config.load_prompt(REPO_ROOT / "prompts" / "extraction-v1.txt")
+    return config.load_prompt(REPO_ROOT / "prompts" / "extraction-v2.txt")
 
 
 @pytest.fixture(scope="module")
@@ -101,7 +106,9 @@ def _response(**overrides: Any) -> dict[str, Any]:
     base: dict[str, Any] = {
         "contract_version": "1",
         "request_id": "req-test",
-        "source": {"filename": "SYN-000001.png", "document_id": None},
+        "source": {
+            "filename": "SYN-000001.png", "document_id": None, "page_count": 1,
+        },
         "status": extraction.STATUS_OK,
         "error": None,
         "parsing_success": True,
@@ -115,6 +122,27 @@ def _response(**overrides: Any) -> dict[str, Any]:
             "warnings": [],
         },
         "raw_response": json.dumps(GOOD_FIELDS),
+        "pages": [
+            {
+                "page": 1,
+                "status": extraction.STATUS_OK,
+                "error": None,
+                "parsing_success": True,
+                "schema_validation_success": True,
+                "candidate_fields": dict(GOOD_FIELDS),
+                "validation": {
+                    "missing_fields": [], "unexpected_fields": [], "type_errors": [],
+                },
+                "warnings": [],
+                "raw_response": json.dumps(GOOD_FIELDS),
+                "runtime": {
+                    "inference_latency_ms": 2180,
+                    "peak_vram_mb": 17920,
+                    "peak_vram_reserved_mb": 18432,
+                },
+            }
+        ],
+        "field_sources": {key: 1 for key in GOOD_FIELDS},
         "model": {
             "model_id": "Qwen/Qwen3-VL-8B-Instruct",
             "resolved_revision": "a" * 40,
@@ -136,11 +164,28 @@ def _response(**overrides: Any) -> dict[str, Any]:
     return base
 
 
-def _handle(upload_path, bundle, schema, prompt, input_config, web_config, extract_fn):
+FIELDS_TEXT = "\n".join(
+    [
+        "invoice_no",
+        "date",
+        "supplier",
+        "currency",
+        "total_amount: integer",
+        "reference_note: string, optional",
+    ]
+)
+
+
+def _handle(
+    upload_path, bundle, field_spec, prompt, input_config, web_config, extract_fn,
+    fields_text: str = FIELDS_TEXT, instruction: str = "",
+):
     return web_app.handle_upload(
         str(upload_path) if upload_path is not None else None,
+        fields_text,
+        instruction,
         bundle=bundle,
-        schema=schema,
+        default_field_spec=field_spec,
         prompt=prompt,
         input_config=input_config,
         web_config=web_config,
@@ -152,12 +197,12 @@ def _handle(upload_path, bundle, schema, prompt, input_config, web_config, extra
 
 
 def test_the_service_function_receives_bytes_and_a_filename(
-    upload, bundle, schema, prompt, input_config, web_config
+    upload, bundle, field_spec, prompt, input_config, web_config
 ) -> None:
     """A temporary upload path must never reach the service function."""
     fake = _fake_extract(_response())
 
-    _handle(upload, bundle, schema, prompt, input_config, web_config, fake)
+    _handle(upload, bundle, field_spec, prompt, input_config, web_config, fake)
 
     call = fake.calls[0]
     assert call["image_bytes"] == upload.read_bytes()
@@ -167,22 +212,22 @@ def test_the_service_function_receives_bytes_and_a_filename(
 
 
 def test_a_web_upload_has_no_document_id(
-    upload, bundle, schema, prompt, input_config, web_config
+    upload, bundle, field_spec, prompt, input_config, web_config
 ) -> None:
     fake = _fake_extract(_response())
 
-    _handle(upload, bundle, schema, prompt, input_config, web_config, fake)
+    _handle(upload, bundle, field_spec, prompt, input_config, web_config, fake)
 
     assert fake.calls[0]["document_id"] is None
 
 
 def test_each_request_gets_its_own_id(
-    upload, bundle, schema, prompt, input_config, web_config
+    upload, bundle, field_spec, prompt, input_config, web_config
 ) -> None:
     fake = _fake_extract(_response())
 
-    _handle(upload, bundle, schema, prompt, input_config, web_config, fake)
-    _handle(upload, bundle, schema, prompt, input_config, web_config, fake)
+    _handle(upload, bundle, field_spec, prompt, input_config, web_config, fake)
+    _handle(upload, bundle, field_spec, prompt, input_config, web_config, fake)
 
     assert fake.calls[0]["request_id"] != fake.calls[1]["request_id"]
 
@@ -191,21 +236,21 @@ def test_each_request_gets_its_own_id(
 
 
 def test_a_successful_extraction_is_displayed(
-    upload, bundle, schema, prompt, input_config, web_config
+    upload, bundle, field_spec, prompt, input_config, web_config
 ) -> None:
     display = _handle(
-        upload, bundle, schema, prompt, input_config, web_config,
+        upload, bundle, field_spec, prompt, input_config, web_config,
         _fake_extract(_response()),
     )
 
-    assert "Extracted" in display.summary
+    assert web_app._STATUS_LABELS[extraction.STATUS_OK] in display.summary
     assert display.prediction["fields"] == GOOD_FIELDS
     assert display.raw_response == json.dumps(GOOD_FIELDS)
     assert "17920" in display.runtime
 
 
 def test_a_parse_failure_is_shown_without_a_prediction(
-    upload, bundle, schema, prompt, input_config, web_config
+    upload, bundle, field_spec, prompt, input_config, web_config
 ) -> None:
     response = _response(
         status=extraction.STATUS_PARSE_FAILED,
@@ -219,17 +264,17 @@ def test_a_parse_failure_is_shown_without_a_prediction(
     )
 
     display = _handle(
-        upload, bundle, schema, prompt, input_config, web_config, _fake_extract(response)
+        upload, bundle, field_spec, prompt, input_config, web_config, _fake_extract(response)
     )
 
-    assert "did not return JSON" in display.summary
+    assert web_app._STATUS_LABELS[extraction.STATUS_PARSE_FAILED] in display.summary
     assert "json_not_found" in display.summary
     assert display.prediction is None
     assert display.raw_response == "I cannot read it."
 
 
 def test_a_schema_failure_shows_the_untouched_candidate(
-    upload, bundle, schema, prompt, input_config, web_config
+    upload, bundle, field_spec, prompt, input_config, web_config
 ) -> None:
     response = _response(
         status=extraction.STATUS_SCHEMA_VALIDATION_FAILED,
@@ -241,7 +286,7 @@ def test_a_schema_failure_shows_the_untouched_candidate(
     )
 
     display = _handle(
-        upload, bundle, schema, prompt, input_config, web_config, _fake_extract(response)
+        upload, bundle, field_spec, prompt, input_config, web_config, _fake_extract(response)
     )
 
     assert display.prediction is None
@@ -250,7 +295,7 @@ def test_a_schema_failure_shows_the_untouched_candidate(
 
 
 def test_an_inference_failure_keeps_the_process_alive(
-    upload, bundle, schema, prompt, input_config, web_config
+    upload, bundle, field_spec, prompt, input_config, web_config
 ) -> None:
     response = _response(
         status=extraction.STATUS_INFERENCE_ERROR,
@@ -264,7 +309,7 @@ def test_an_inference_failure_keeps_the_process_alive(
     )
 
     display = _handle(
-        upload, bundle, schema, prompt, input_config, web_config, _fake_extract(response)
+        upload, bundle, field_spec, prompt, input_config, web_config, _fake_extract(response)
     )
 
     assert "CUDA out of memory" in display.summary
@@ -275,26 +320,26 @@ def test_an_inference_failure_keeps_the_process_alive(
 
 
 def test_a_missing_upload_produces_an_input_error(
-    bundle, schema, prompt, input_config, web_config
+    bundle, field_spec, prompt, input_config, web_config
 ) -> None:
     """The response comes from extraction, not assembled by the UI."""
     fake = _fake_extract(_response())
 
-    display = _handle(None, bundle, schema, prompt, input_config, web_config, fake)
+    display = _handle(None, bundle, field_spec, prompt, input_config, web_config, fake)
 
     assert fake.calls == []
-    assert "rejected" in display.summary
+    assert web_app._STATUS_LABELS[extraction.STATUS_INPUT_ERROR] in display.summary
     assert web_app.NO_UPLOAD_MESSAGE in display.summary
     assert display.prediction is None
 
 
 def test_an_unreadable_upload_produces_an_input_error(
-    tmp_path, bundle, schema, prompt, input_config, web_config
+    tmp_path, bundle, field_spec, prompt, input_config, web_config
 ) -> None:
     fake = _fake_extract(_response())
 
     display = _handle(
-        tmp_path / "gone.png", bundle, schema, prompt, input_config, web_config, fake
+        tmp_path / "gone.png", bundle, field_spec, prompt, input_config, web_config, fake
     )
 
     assert fake.calls == []
@@ -302,13 +347,13 @@ def test_an_unreadable_upload_produces_an_input_error(
 
 
 def test_the_real_service_function_rejects_a_bad_extension(
-    tmp_path, bundle, schema, prompt, input_config, web_config
+    tmp_path, bundle, field_spec, prompt, input_config, web_config
 ) -> None:
     """End to end through the real validator, still without a model."""
     path = tmp_path / "notes.txt"
     path.write_bytes(b"hello")
 
-    display = _handle(path, bundle, schema, prompt, input_config, web_config, None)
+    display = _handle(path, bundle, field_spec, prompt, input_config, web_config, None)
 
     assert "unsupported_extension" in display.summary
 
@@ -354,12 +399,164 @@ def test_runtime_metrics_can_be_hidden(web_config) -> None:
 # --- Logging (SPEC.md 11) --------------------------------------------------
 
 
+def test_a_multi_page_result_is_shown_per_page(web_config) -> None:
+    """A merged answer must show which page each value came from."""
+    second = {
+        "page": 2,
+        "status": extraction.STATUS_OK,
+        "error": None,
+        "parsing_success": True,
+        "schema_validation_success": True,
+        "candidate_fields": {"reference_note": "TEST-NOTE-0042"},
+        "validation": {"missing_fields": [], "unexpected_fields": [], "type_errors": []},
+        "warnings": [],
+        "raw_response": '{"reference_note": "TEST-NOTE-0042"}',
+        "runtime": {"inference_latency_ms": 900, "peak_vram_mb": 1, "peak_vram_reserved_mb": 2},
+    }
+    response = _response()
+    response["source"] = dict(response["source"]) | {"page_count": 2}
+    response["pages"] = [response["pages"][0], second]
+    response["raw_response"] = None
+    response["field_sources"] = {key: 1 for key in GOOD_FIELDS} | {"reference_note": 2}
+
+    display = web_app.build_display(response, web_config)
+
+    assert "`2`" in display.summary and "병합" in display.summary
+    assert display.pages["page_count"] == 2
+    assert [page["page"] for page in display.pages["pages"]] == [1, 2]
+    assert display.details["field_sources"]["reference_note"] == 2
+    assert display.raw_response == ""
+
+
+def test_a_single_page_result_still_shows_one_page(web_config) -> None:
+    display = web_app.build_display(_response(), web_config)
+
+    assert display.pages["page_count"] == 1
+    assert "`pages`:" not in display.summary
+
+
+def test_page_raw_responses_follow_the_display_option(web_config) -> None:
+    hidden = _web_config_with(web_config, show_raw_response=False)
+
+    display = web_app.build_display(_response(), hidden)
+
+    assert display.pages["pages"][0]["raw_response"] is None
+
+
+# --- The field list decides what is asked for ------------------------------
+
+
+def test_the_typed_field_list_becomes_the_request(
+    upload, bundle, field_spec, prompt, input_config, web_config
+) -> None:
+    """What the user typed, not the saved file, decides what is extracted."""
+    fake = _fake_extract(_response())
+
+    _handle(
+        upload, bundle, field_spec, prompt, input_config, web_config, fake,
+        fields_text="invoice_no\ntotal_amount: number",
+    )
+
+    sent = fake.calls[0]["field_spec"]
+    assert sent.field_names == ("invoice_no", "total_amount")
+    assert sent.field("total_amount").type == "number"
+    assert sent.source == "request"
+    assert sent.version.startswith("request:")
+
+
+def test_the_instruction_reaches_the_request(
+    upload, bundle, field_spec, prompt, input_config, web_config
+) -> None:
+    fake = _fake_extract(_response())
+
+    _handle(
+        upload, bundle, field_spec, prompt, input_config, web_config, fake,
+        fields_text="invoice_no", instruction="The total is on the last page.",
+    )
+
+    assert fake.calls[0]["field_spec"].instruction == "The total is on the last page."
+
+
+def test_an_unusable_field_list_never_reaches_the_model(
+    upload, bundle, field_spec, prompt, input_config, web_config
+) -> None:
+    fake = _fake_extract(_response())
+
+    display = _handle(
+        upload, bundle, field_spec, prompt, input_config, web_config, fake,
+        fields_text="Invoice No\ntotal: money",
+    )
+
+    assert fake.calls == []
+    assert "invalid_field_spec" in display.summary
+    assert web_app.FIELD_SPEC_ERROR_HEADER in display.summary
+    assert "not a usable field name" in display.summary
+    assert "not understood" in display.summary
+
+
+def test_an_empty_field_list_is_refused(
+    upload, bundle, field_spec, prompt, input_config, web_config
+) -> None:
+    fake = _fake_extract(_response())
+
+    display = _handle(
+        upload, bundle, field_spec, prompt, input_config, web_config, fake,
+        fields_text="",
+    )
+
+    assert fake.calls == []
+    assert "at least one field" in display.summary
+
+
+def test_the_field_list_is_checked_before_the_upload(
+    bundle, field_spec, prompt, input_config, web_config
+) -> None:
+    """A bad list is worth reporting even when no file was chosen."""
+    fake = _fake_extract(_response())
+
+    display = _handle(
+        None, bundle, field_spec, prompt, input_config, web_config, fake,
+        fields_text="Invoice No",
+    )
+
+    assert "invalid_field_spec" in display.summary
+    assert web_app.FIELD_SPEC_ERROR_HEADER in display.summary
+
+
+def test_the_real_service_function_answers_the_typed_fields(
+    upload, bundle, field_spec, prompt, input_config, web_config
+) -> None:
+    """End to end through the real prompt and parser, without a model."""
+    display = web_app.handle_upload(
+        str(upload),
+        "invoice_no\ntotal_amount: number",
+        "Totals are on the last page.",
+        bundle=bundle,
+        default_field_spec=field_spec,
+        prompt=prompt,
+        input_config=input_config,
+        web_config=web_config,
+        extract_fn=lambda **kwargs: extraction.extract_document(
+            **kwargs,
+            run_inference_fn=lambda _b, _i, _text: InferenceResult(
+                json.dumps({"invoice_no": "TEST-2026-0001", "total_amount": 2367.11}),
+                10, None, None,
+            ),
+        ),
+    )
+
+    assert display.prediction["fields"] == {
+        "invoice_no": "TEST-2026-0001",
+        "total_amount": 2367.11,
+    }
+
+
 def test_the_log_line_carries_no_filename_image_or_result(
-    upload, bundle, schema, prompt, input_config, web_config, caplog
+    upload, bundle, field_spec, prompt, input_config, web_config, caplog
 ) -> None:
     with caplog.at_level(logging.INFO, logger="qwen3vl.web"):
         _handle(
-            upload, bundle, schema, prompt, input_config, web_config,
+            upload, bundle, field_spec, prompt, input_config, web_config,
             _fake_extract(_response()),
         )
 
@@ -431,11 +628,11 @@ def test_cleanup_can_be_disabled(tmp_path, web_config) -> None:
 
 
 def test_the_interface_builds_with_the_safe_settings(
-    bundle, schema, prompt, input_config, web_config
+    bundle, field_spec, prompt, input_config, web_config
 ) -> None:
     demo = web_app.build_interface(
         bundle=bundle,
-        schema=schema,
+        default_field_spec=field_spec,
         prompt=prompt,
         input_config=input_config,
         web_config=web_config,
@@ -445,6 +642,40 @@ def test_the_interface_builds_with_the_safe_settings(
     assert web_config.host == "127.0.0.1"
     assert web_config.share is False
     assert web_config.event_concurrency == 1
+
+
+def test_launch_arguments_exist_in_the_installed_gradio(
+    web_config, input_config
+) -> None:
+    """A dropped keyword would otherwise only surface on the GPU pod.
+
+    Gradio 6 removed `show_api`; this test is what catches the next removal.
+    """
+    import inspect
+
+    accepted = set(inspect.signature(gr.Blocks.launch).parameters)
+    kwargs = web_app.launch_kwargs(web_config, input_config)
+
+    unknown = sorted(set(kwargs) - accepted)
+    assert unknown == [], f"gradio {gr.__version__} does not accept {unknown}"
+
+
+def test_launch_binds_to_loopback_without_sharing(web_config, input_config) -> None:
+    kwargs = web_app.launch_kwargs(web_config, input_config)
+
+    assert kwargs["server_name"] == "127.0.0.1"
+    assert kwargs["share"] is False
+    assert kwargs["inbrowser"] is False
+    assert kwargs["max_file_size"] == input_config.max_file_bytes
+
+
+def test_launch_exposes_no_api_surface(web_config, input_config) -> None:
+    """Phase 1 serves a UI and nothing else (SPEC.md 2.3)."""
+    kwargs = web_app.launch_kwargs(web_config, input_config)
+
+    assert kwargs["footer_links"] == []
+    assert kwargs["mcp_server"] is False
+    assert kwargs["enable_monitoring"] is False
 
 
 def test_gradio_is_imported_only_by_this_module() -> None:

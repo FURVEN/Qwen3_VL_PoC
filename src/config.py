@@ -36,6 +36,11 @@ __all__ = [
     "ConfigError",
     "SchemaField",
     "SchemaConfig",
+    "FieldSpec",
+    "FieldSpecError",
+    "parse_field_spec",
+    "field_spec_to_text",
+    "replace_instruction",
     "PromptFile",
     "ModelSection",
     "ImageSection",
@@ -53,6 +58,7 @@ __all__ = [
     "EvaluationConfig",
     "WebConfig",
     "AppConfig",
+    "INSTRUCTION_PLACEHOLDER",
     "find_placeholders",
     "sha256_file",
     "load_model_config",
@@ -106,6 +112,8 @@ WEB_REQUIRED_SHARE: Final[bool] = False
 WEB_REQUIRED_EVENT_CONCURRENCY: Final[int] = 1
 
 PROMPT_PLACEHOLDER: Final[str] = "{{SCHEMA_FIELDS_JSON}}"
+# Optional. Present when the prompt accepts a per-request instruction.
+INSTRUCTION_PLACEHOLDER: Final[str] = "{{EXTRA_INSTRUCTION}}"
 _PLACEHOLDER_PATTERN: Final[re.Pattern[str]] = re.compile(r"\{\{[^{}]*\}\}")
 
 _SPLIT_SUM_TOLERANCE: Final[float] = 1e-9
@@ -133,6 +141,7 @@ class SchemaConfig:
     version: str
     document_type: str
     fields: tuple[SchemaField, ...]
+    instruction: str = ""
     unknown_keys: tuple[str, ...] = ()
 
     @property
@@ -145,6 +154,198 @@ class SchemaConfig:
                 return candidate
         return None
 
+    def to_field_spec(self) -> "FieldSpec":
+        """The runtime form, so a saved file and a typed list are the same thing."""
+        return FieldSpec(
+            fields=self.fields,
+            document_type=self.document_type,
+            version=self.version,
+            instruction=self.instruction,
+            sha256=_spec_identity(self.fields, self.document_type, self.instruction),
+            source=f"file:{self.path.name}",
+        )
+
+
+class FieldSpecError(Exception):
+    """A field specification typed by a user could not be understood."""
+
+
+@dataclass(frozen=True)
+class FieldSpec:
+    """What to extract from one document, decided at request time.
+
+    This is the runtime form of the schema. It comes either from a saved YAML
+    file or from what a user typed into the UI, and from here down the pipeline
+    does not care which: the prompt is rendered from it and the response is
+    validated against it.
+
+    ``version`` identifies the spec in the response and in run metadata. A saved
+    file supplies its own; a typed spec gets ``request:<hash>`` so two identical
+    specs always carry the same id and two different ones never collide.
+    """
+
+    fields: tuple[SchemaField, ...]
+    document_type: str
+    version: str
+    instruction: str
+    sha256: str
+    source: str
+
+    @property
+    def field_names(self) -> tuple[str, ...]:
+        return tuple(field.name for field in self.fields)
+
+    def field(self, name: str) -> SchemaField | None:
+        for candidate in self.fields:
+            if candidate.name == name:
+                return candidate
+        return None
+
+
+_FIELD_NAME_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]*$")
+_REQUIRED_WORDS: Final[frozenset[str]] = frozenset({"required"})
+_OPTIONAL_WORDS: Final[frozenset[str]] = frozenset({"optional"})
+
+DEFAULT_FIELD_TYPE: Final[str] = "string"
+MAX_SPEC_FIELDS: Final[int] = 40
+MAX_INSTRUCTION_CHARS: Final[int] = 2000
+
+
+def _spec_identity(
+    fields: Sequence[SchemaField], document_type: str, instruction: str
+) -> str:
+    """A stable hash over everything that changes what the model is asked."""
+    payload = "\n".join(
+        f"{field.name}:{field.type}:{field.required}" for field in fields
+    )
+    material = f"{document_type}\n{payload}\n{instruction.strip()}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def parse_field_spec(
+    text: str,
+    *,
+    document_type: str = "document",
+    instruction: str = "",
+    source: str = "request",
+) -> FieldSpec:
+    """Turn a typed field list into a spec.
+
+    One field per line. ``#`` starts a comment and blank lines are ignored::
+
+        invoice_no
+        invoice_date
+        total_amount: number
+        sales_order_no: string, optional
+
+    A bare name is a string. ``optional`` and ``required`` are still accepted
+    for saved specifications, but they do not change what the model is asked:
+    every field may come back ``null`` regardless, and the flag only affects
+    document_accuracy at evaluation time.
+
+    Everything is reported at once so a user fixing a list does not have to
+    resubmit for each mistake.
+    """
+    if len(instruction) > MAX_INSTRUCTION_CHARS:
+        raise FieldSpecError(
+            f"the extra instruction is {len(instruction)} characters; the limit "
+            f"is {MAX_INSTRUCTION_CHARS}"
+        )
+
+    errors: list[str] = []
+    fields: list[SchemaField] = []
+    seen: set[str] = set()
+
+    for number, raw in enumerate(text.splitlines(), start=1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+
+        name, _, remainder = line.partition(":")
+        name = name.strip()
+        parts = [part.strip().lower() for part in remainder.split(",") if part.strip()]
+
+        if not _FIELD_NAME_PATTERN.match(name):
+            errors.append(
+                f"line {number}: {name!r} is not a usable field name; use lower "
+                "case letters, digits and underscores, starting with a letter"
+            )
+            continue
+        if name in seen:
+            errors.append(f"line {number}: {name!r} is listed more than once")
+            continue
+        seen.add(name)
+
+        field_type = DEFAULT_FIELD_TYPE
+        required = True
+        for part in parts:
+            if part in SCHEMA_FIELD_TYPES:
+                field_type = part
+            elif part in _OPTIONAL_WORDS:
+                required = False
+            elif part in _REQUIRED_WORDS:
+                required = True
+            else:
+                errors.append(
+                    f"line {number}: {part!r} is not understood; expected one of "
+                    f"{sorted(SCHEMA_FIELD_TYPES)}, 'required' or 'optional'"
+                )
+        fields.append(SchemaField(name=name, type=field_type, required=required))
+
+    if not fields and not errors:
+        errors.append("no fields were given; list at least one field to extract")
+    if len(fields) > MAX_SPEC_FIELDS:
+        errors.append(
+            f"{len(fields)} fields exceeds the limit of {MAX_SPEC_FIELDS}; a very "
+            "long list makes every field less reliable"
+        )
+    if errors:
+        raise FieldSpecError("\n".join(errors))
+
+    digest = _spec_identity(fields, document_type, instruction)
+    return FieldSpec(
+        fields=tuple(fields),
+        document_type=document_type,
+        version=f"request:{digest[:12]}",
+        instruction=instruction.strip(),
+        sha256=digest,
+        source=source,
+    )
+
+
+def replace_instruction(field_spec: FieldSpec, instruction: str) -> FieldSpec:
+    """The same fields with a different instruction, and a new identity.
+
+    The identity changes because the model is being asked something different,
+    and two runs are only comparable when it matches.
+    """
+    text = instruction.strip()
+    if len(text) > MAX_INSTRUCTION_CHARS:
+        raise FieldSpecError(
+            f"the extra instruction is {len(text)} characters; the limit is "
+            f"{MAX_INSTRUCTION_CHARS}"
+        )
+    digest = _spec_identity(field_spec.fields, field_spec.document_type, text)
+    return FieldSpec(
+        fields=field_spec.fields,
+        document_type=field_spec.document_type,
+        version=f"{field_spec.version}+instruction:{digest[:8]}" if text else field_spec.version,
+        instruction=text,
+        sha256=digest,
+        source=field_spec.source,
+    )
+
+
+def field_spec_to_text(field_spec: FieldSpec) -> str:
+    """The editable text form of a spec, for prefilling the UI."""
+    lines = []
+    for field in field_spec.fields:
+        suffix = "" if field.type == DEFAULT_FIELD_TYPE else f": {field.type}"
+        if not field.required:
+            suffix = f"{suffix or ':' + ' ' + DEFAULT_FIELD_TYPE}, optional"
+        lines.append(f"{field.name}{suffix}")
+    return "\n".join(lines) + "\n"
+
 
 @dataclass(frozen=True)
 class PromptFile:
@@ -154,6 +355,11 @@ class PromptFile:
     version: str
     sha256: str
     text: str
+
+    @property
+    def accepts_instruction(self) -> bool:
+        """Whether this template has a slot for a per-request instruction."""
+        return INSTRUCTION_PLACEHOLDER in self.text
 
 
 @dataclass(frozen=True)
@@ -201,6 +407,8 @@ class InputConfig:
     max_decode_pixels: int
     verify_actual_format: bool
     apply_exif_orientation: bool
+    max_pdf_pages: int
+    pdf_render_dpi: int
     unknown_keys: tuple[str, ...] = ()
 
     @property
@@ -756,6 +964,8 @@ def load_input_config(path: Path) -> InputConfig:
         max_decode_pixels = section.integer("max_decode_pixels", minimum=1)
         verify_actual_format = section.boolean("verify_actual_format")
         apply_exif = section.boolean("apply_exif_orientation")
+        max_pdf_pages = section.integer("max_pdf_pages", minimum=1)
+        pdf_render_dpi = section.integer("pdf_render_dpi", minimum=36, maximum=600)
         section.finish()
         if extensions is not None:
             lowered = tuple(item.lower() for item in extensions)
@@ -772,6 +982,8 @@ def load_input_config(path: Path) -> InputConfig:
             and max_decode_pixels is not None
             and verify_actual_format is not None
             and apply_exif is not None
+            and max_pdf_pages is not None
+            and pdf_render_dpi is not None
         ):
             config = InputConfig(
                 path=path,
@@ -783,6 +995,8 @@ def load_input_config(path: Path) -> InputConfig:
                 max_decode_pixels=max_decode_pixels,
                 verify_actual_format=verify_actual_format,
                 apply_exif_orientation=apply_exif,
+                max_pdf_pages=max_pdf_pages,
+                pdf_render_dpi=pdf_render_dpi,
             )
 
     root.finish()
@@ -800,6 +1014,11 @@ def load_schema_config(path: Path) -> SchemaConfig:
 
     version = root.string("version")
     document_type = root.string("document_type")
+    instruction = ""
+    if "instruction" in data:
+        instruction = root.string("instruction") or ""
+    else:
+        root.ignore("instruction")
     raw_fields = root.raw_mapping("fields")
 
     fields: list[SchemaField] = []
@@ -833,6 +1052,7 @@ def load_schema_config(path: Path) -> SchemaConfig:
         version=version,
         document_type=document_type,
         fields=tuple(fields),
+        instruction=instruction,
         unknown_keys=tuple(unknown),
     )
 
@@ -859,17 +1079,24 @@ def load_prompt(path: Path) -> PromptFile:
         errors.append(f"{path}: prompt file is empty")
 
     placeholders = _PLACEHOLDER_PATTERN.findall(text)
-    unexpected = sorted({item for item in placeholders if item != PROMPT_PLACEHOLDER})
+    known = {PROMPT_PLACEHOLDER, INSTRUCTION_PLACEHOLDER}
+    unexpected = sorted({item for item in placeholders if item not in known})
     if unexpected:
         errors.append(
-            f"{path}: unknown placeholder(s) {unexpected}; only "
-            f"{PROMPT_PLACEHOLDER} is supported"
+            f"{path}: unknown placeholder(s) {unexpected}; supported are "
+            f"{sorted(known)}"
         )
     occurrences = placeholders.count(PROMPT_PLACEHOLDER)
     if occurrences != 1:
         errors.append(
             f"{path}: must contain {PROMPT_PLACEHOLDER} exactly once, "
             f"found {occurrences}"
+        )
+    instruction_slots = placeholders.count(INSTRUCTION_PLACEHOLDER)
+    if instruction_slots > 1:
+        errors.append(
+            f"{path}: {INSTRUCTION_PLACEHOLDER} may appear at most once, "
+            f"found {instruction_slots}"
         )
 
     _raise_if_errors(errors)
