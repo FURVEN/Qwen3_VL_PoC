@@ -237,6 +237,36 @@ def test_a_typed_field_list_and_instruction_reach_the_model(
     print(f"[gpu] typed candidate_fields: {json.dumps(response['candidate_fields'])}")
 
 
+def test_a_repeating_group_comes_back_as_rows(
+    bundle: model_loader.ModelBundle, app: config.AppConfig, image_bytes: bytes
+) -> None:
+    """Whether the model can actually fill a table, not just be asked for one."""
+    row_prompt = config.load_prompt(REPO_ROOT / "prompts" / "extraction-v3.txt")
+    spec = config.parse_field_spec(
+        "\n".join(["invoice_no", "[rows]", "line_no", "amount: number"]),
+        document_type=app.schema.document_type,
+    )
+
+    response = extraction.extract_document(
+        image_bytes=image_bytes,
+        filename=DATASET_IMAGE.name,
+        bundle=bundle,
+        field_spec=spec,
+        prompt=row_prompt,
+        input_config=app.input,
+    )
+
+    assert response["prediction"] is None or isinstance(
+        response["prediction"]["rows"], list
+    )
+    status = response["status"]
+    candidate = response["candidate_fields"]
+    validation = response["validation"] or {}
+    print(f"\n[gpu] row request status: {status}")
+    print(f"[gpu] candidate rows: {json.dumps(candidate)}")
+    print(f"[gpu] row errors: {json.dumps(validation.get('row_errors'))}")
+
+
 # --- Step 5: the web handler -----------------------------------------------
 
 

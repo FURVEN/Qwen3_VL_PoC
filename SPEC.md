@@ -611,6 +611,25 @@ fields:
     required: false
 ```
 
+**반복 행(Repeating Group).** 품목표처럼 한 문서 안에서 여러 줄이 반복되는 항목은 별도 그룹으로 지정한다. 요청 입력에서는 `[rows]` 줄로 구분한다. 위쪽은 문서당 값 하나(Document Field), 아래쪽은 행마다 값 하나(Row Field)다.
+
+```text
+invoice_no
+total_usd: number
+
+[rows]
+line_no
+description
+unit_price_usd: number
+```
+
+- 모델은 행 배열을 `rows` Key에 담아 반환한다. 따라서 Document Field 이름으로 `rows`를 쓸 수 없다.
+- 같은 이름이 두 그룹에 동시에 있어도 된다. 문서 합계와 행 합계는 다른 질문이다.
+- 필드를 두 그룹 사이로 옮기면 Field Specification 식별자가 바뀐다. 이름이 같아도 다른 질문이기 때문이다.
+- 행 Field 수 상한은 20이다.
+- `[rows]`를 쓰지 않으면 기존과 완전히 동일하게 동작한다. 행 그룹은 선택 사항이다.
+- 저장된 Schema 파일은 Phase 1에서 행 그룹을 선언하지 않는다. Batch와 자동 평가는 행을 다루지 않으며, 행 단위 Metric은 별도 Spec 대상이다.
+
 업무 필드와 허용오차는 기술 코드가 임의로 결정하지 않는다. Config로 주어진 Schema와 Normalization Rule만 사용한다.
 
 저장된 Field Specification 파일은 선택적으로 `instruction` Key를 가질 수 있다. 그 값은 아래 Prompt Rules의 추가 지시로 전달된다.
@@ -618,7 +637,9 @@ fields:
 Schema 규칙:
 
 - `version`은 필수이며 Run Response와 Artifact에 기록한다.
-- 모델이 출력해야 하는 JSON은 `fields`에 정의된 Key를 가진 **Flat JSON Object**다. `document_id`, `document_type`, `fields`, `warnings` Wrapper는 모델 출력 대상이 아니다.
+- 모델이 출력해야 하는 JSON은 `fields`에 정의된 Key를 가진 **Flat JSON Object**다. `document_id`, `document_type`, `fields`, `warnings` Wrapper는 모델 출력 대상이 아니다. 행 그룹을 요청한 경우에만 `rows` Key가 추가되고, 그 값은 Object의 배열이다.
+- 행 검증은 행마다 독립적으로 한다. 누락 Key, 요청하지 않은 Key, Type 불일치를 행 번호와 함께 `row_errors`로 보고한다. 실패한 행을 삭제하거나 보정하지 않는다.
+- 빈 배열은 실패가 아니다. 표가 없는 페이지에 대한 사실이다.
 - 모든 Schema Key는 모델 출력 Object에 존재해야 한다. 문서에 없거나 읽을 수 없는 값은 Key를 생략하지 않고 `null`로 출력한다.
 - 모든 Field는 `null`을 허용한다. `required`는 Parser의 null 허용 여부가 아니라 `document_accuracy` 계산에 포함할 Field인지 나타낸다.
 - 누락 Key, Schema 외 Key, null이 아닌 값의 Type 불일치는 Schema Validation 실패다. Parser는 Type Coercion, 누락값 생성, Schema 외 Key 제거를 하지 않는다.
@@ -629,6 +650,7 @@ Prompt는 `prompts/`에서 중앙 관리하고 모든 추론 CLI에 `--prompt`�
 
 Prompt Template은 두 개의 Placeholder를 지원한다.
 
+- `{{SCHEMA_ROWS_JSON}}` — 선택, 최대 한 번. 행 Field 이름과 Type을 담은 Object 하나를 배열에 넣어(`[{"line_no": "string"}]`) 치환한다. 행 그룹이 없으면 `[]`다. 행 그룹을 요청했는데 Template에 이 Placeholder가 없으면 실행을 거부한다. 모델에게 행을 요청하지 않은 채 행을 기다리게 되기 때문이다.
 - `{{SCHEMA_FIELDS_JSON}}` — 필수, 정확히 한 번. Field Specification의 Field 이름과 Type을 Key 정렬한 JSON(`{"invoice_no": "string"}`)으로 치환한다. `required`는 넣지 않는다. 모든 Field는 어차피 `null`을 허용하므로, required를 알려주면 문서에 없는 값을 지어내도록 유도할 뿐이다. required는 Evaluation의 `document_accuracy` 계산에만 쓴다.
 - `{{EXTRA_INSTRUCTION}}` — 선택, 최대 한 번. 요청자가 입력한 추가 지시를 담는다. 지시가 없으면 빈 문자열로 치환된다.
 
@@ -685,6 +707,21 @@ Rules:
 }
 ```
 
+행 그룹을 요청하면 `prediction`에 `rows`가 추가된다. 요청하지 않으면 빈 배열이다. Key 자체를 없애지 않는 이유는 `prediction`의 형태가 요청에 따라 달라지지 않게 하기 위해서다.
+
+```json
+{
+  "document_id": null,
+  "document_type": "commercial_invoice",
+  "fields": { "invoice_no": "IAHA38857", "total_usd": 693.97 },
+  "rows": [
+    { "line_no": "1.1", "description": "...", "unit_price_usd": 131.95 },
+    { "line_no": "2.1", "description": "...", "unit_price_usd": 313.49 }
+  ],
+  "warnings": ["merged_from_multiple_pages"]
+}
+```
+
 규칙:
 
 - Schema에 없는 Field를 임의로 추가하지 않는다.
@@ -725,7 +762,8 @@ Rules:
   "validation": {
     "missing_fields": [],
     "unexpected_fields": [],
-    "type_errors": []
+    "type_errors": [],
+    "row_errors": []
   },
   "prediction": {
     "document_id": "SYN-000001",
@@ -799,6 +837,9 @@ Status별 필드 관계:
 - `pages`: 페이지별 결과 배열. 각 항목은 `page`, `status`, `parsing_success`, `schema_validation_success`, `candidate_fields`, `validation`, `warnings`, `raw_response`, `runtime`, `error`를 가진다. 이미지 입력도 1개짜리 배열을 갖는다.
 - 최상위 `candidate_fields`: 페이지 병합 결과다. Schema Field마다 페이지 순서로 처음 나온 non-null 값을 쓴다. 어떤 페이지도 만들지 않은 Key는 병합 결과에도 없어서 Schema Validation이 누락으로 잡는다. Schema 외 Key도 버리지 않고 유지한다.
 - `field_sources`: 각 값이 몇 페이지에서 왔는지 기록한다. 값이 null이거나 Key가 없으면 `null`이다.
+- **행은 병합 규칙이 다르다.** 표는 페이지마다 반복되는 것이 아니라 페이지를 넘어 이어지므로, `rows`는 페이지 순서대로 **이어붙인다**. Document Field처럼 첫 non-null을 취하면 2페이지 이후의 행이 전부 사라진다.
+- `row_sources`: 병합된 행 배열과 같은 길이의 배열로, 각 행이 몇 페이지에서 왔는지 기록한다. 행 그룹을 요청하지 않았으면 빈 배열이다.
+- 어떤 페이지가 `rows`를 배열이 아닌 값으로 반환하면 그 값을 그대로 남겨 Schema Validation이 잡게 한다. Parser는 형태를 고치지 않는다.
 - 최상위 `raw_response`: 페이지가 1개면 그 페이지의 Raw Response, 2개 이상이면 `null`이다. 여러 Raw Response를 이어붙이면 모델이 낸 응답이 아니게 되므로 `pages[].raw_response`가 정본이다.
 - `prediction.warnings`: 병합된 예측에는 `merged_from_multiple_pages`가 붙는다.
 - 모든 페이지가 `inference_error`면 문서도 `inference_error`, 어떤 페이지도 파싱되지 않으면 `parse_failed`다. 그 외에는 병합 결과의 Schema Validation이 문서 status를 정한다. 한 페이지가 실패해도 나머지 페이지의 값은 살아남는다.
@@ -844,7 +885,7 @@ web:
 
 입력:
 
-- **추출할 필드 목록** (필수). 한 줄에 한 필드. 이름만 쓰면 required string이고, `: number`·`: integer`·`: boolean`으로 타입을, `, optional`로 선택 필드를 지정한다. `#`로 시작하는 줄과 빈 줄은 무시한다. 화면은 `--schema`로 준 파일의 필드로 미리 채운다.
+- **추출할 필드 목록** (필수). 한 줄에 한 필드. 이름만 쓰면 string이고, `: number`·`: integer`·`: boolean`으로 타입을 지정한다. `#`로 시작하는 줄과 빈 줄은 무시한다. 품목표처럼 반복되는 항목은 `[rows]` 줄 아래에 적는다. 화면은 `--schema`로 준 파일의 필드로 미리 채운다.
 - **추가 지시** (선택). 이 요청에만 적용되는 안내. Prompt Template에 `{{EXTRA_INSTRUCTION}}`이 없으면 입력란을 비활성화한다.
 - 이미지 또는 PDF 업로드 (1건, `configs/input.yaml` 제한 적용)
 - 실행 버튼
@@ -854,6 +895,7 @@ web:
 출력 (모두 Extraction Response의 필드를 그대로 표시한다):
 
 - `prediction.fields`, `prediction.warnings` JSON
+- `prediction.rows` 테이블. 행이 없으면 표시하지 않는다. 여러 페이지 문서에서는 각 행의 출처 페이지를 함께 보여준다. 표는 배치일 뿐이며 값을 다시 해석하지 않는다.
 - `status`, `parsing_success`, `schema_validation_success`, `validation`, `error.message`
 - `raw_response` (`show_raw_response`가 true인 경우)
 - `runtime.latency_ms`, `runtime.peak_vram_mb` (`show_runtime_metrics`가 true인 경우)

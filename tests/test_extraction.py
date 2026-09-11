@@ -427,6 +427,7 @@ CONTRACT_KEYS = {
     "raw_response",
     "pages",
     "field_sources",
+    "row_sources",
     "model",
     "runtime",
 }
@@ -726,7 +727,7 @@ def test_a_corrupt_pdf_is_rejected(bundle, field_spec, prompt, input_config) -> 
 
 
 def test_the_first_non_null_value_wins(field_spec: config.FieldSpec) -> None:
-    merged, sources = extraction.merge_page_candidates(
+    merged, sources, _ = extraction.merge_page_candidates(
         [
             {"invoice_no": None, "supplier": "FROM-PAGE-1"},
             {"invoice_no": "FROM-PAGE-2", "supplier": "FROM-PAGE-2"},
@@ -740,7 +741,7 @@ def test_the_first_non_null_value_wins(field_spec: config.FieldSpec) -> None:
 
 
 def test_a_field_null_on_every_page_stays_null(field_spec: config.FieldSpec) -> None:
-    merged, sources = extraction.merge_page_candidates(
+    merged, sources, _ = extraction.merge_page_candidates(
         [{"invoice_no": None}, {"invoice_no": None}], field_spec
     )
 
@@ -750,14 +751,14 @@ def test_a_field_null_on_every_page_stays_null(field_spec: config.FieldSpec) -> 
 
 def test_a_key_no_page_produced_stays_absent(field_spec: config.FieldSpec) -> None:
     """So schema validation still reports it as missing."""
-    merged, _ = extraction.merge_page_candidates([{"invoice_no": "X"}], field_spec)
+    merged, _, _ = extraction.merge_page_candidates([{"invoice_no": "X"}], field_spec)
 
     assert "currency" not in merged
 
 
 def test_unexpected_keys_survive_the_merge(field_spec: config.FieldSpec) -> None:
     """Dropping them would hide what the model invented."""
-    merged, sources = extraction.merge_page_candidates(
+    merged, sources, _ = extraction.merge_page_candidates(
         [{"invoice_no": "X"}, {"vat_amount": 100}], field_spec
     )
 
@@ -767,7 +768,178 @@ def test_unexpected_keys_survive_the_merge(field_spec: config.FieldSpec) -> None
 
 def test_no_candidate_at_all_merges_to_nothing(field_spec: config.FieldSpec) -> None:
     """An all-null object would validate and look like a real extraction."""
-    merged, sources = extraction.merge_page_candidates([None, None], field_spec)
+    merged, sources, _ = extraction.merge_page_candidates([None, None], field_spec)
 
     assert merged is None
     assert sources == {}
+
+
+# --- Repeating rows (SPEC.md 9, 10) ----------------------------------------
+
+
+ROW_SPEC_TEXT = "\n".join(
+    ["invoice_no", "total_usd: number", "[rows]", "line_no", "unit_price: number"]
+)
+
+
+@pytest.fixture(scope="module")
+def row_spec() -> config.FieldSpec:
+    return config.parse_field_spec(ROW_SPEC_TEXT)
+
+
+@pytest.fixture(scope="module")
+def row_prompt() -> config.PromptFile:
+    return config.load_prompt(REPO_ROOT / "prompts" / "extraction-v3.txt")
+
+
+def page_answer(invoice, total, rows):
+    return json.dumps(
+        {"invoice_no": invoice, "total_usd": total, "rows": rows}, ensure_ascii=False
+    )
+
+
+def test_rows_from_every_page_are_kept(row_spec, row_prompt, bundle, input_config):
+    """The failure that motivated rows: page 2 held the table, page 1 a note."""
+    response = extraction.extract_document(
+        image_bytes=pdf_bytes(pages=2),
+        filename="two-page.pdf",
+        bundle=bundle,
+        field_spec=row_spec,
+        prompt=row_prompt,
+        input_config=input_config,
+        run_inference_fn=paged_responder(
+            [
+                page_answer("INV-1", None, []),
+                page_answer(
+                    None,
+                    693.97,
+                    [
+                        {"line_no": "1.1", "unit_price": 131.95},
+                        {"line_no": "2.1", "unit_price": 313.49},
+                    ],
+                ),
+            ]
+        ),
+    )
+
+    assert response["status"] == extraction.STATUS_OK
+    assert response["prediction"]["rows"] == [
+        {"line_no": "1.1", "unit_price": 131.95},
+        {"line_no": "2.1", "unit_price": 313.49},
+    ]
+    assert response["prediction"]["fields"] == {"invoice_no": "INV-1", "total_usd": 693.97}
+
+
+def test_row_sources_say_which_page_each_row_came_from(
+    row_spec, row_prompt, bundle, input_config
+):
+    response = extraction.extract_document(
+        image_bytes=pdf_bytes(pages=2),
+        filename="two-page.pdf",
+        bundle=bundle,
+        field_spec=row_spec,
+        prompt=row_prompt,
+        input_config=input_config,
+        run_inference_fn=paged_responder(
+            [
+                page_answer("INV-1", None, [{"line_no": "1.1", "unit_price": 1.0}]),
+                page_answer(
+                    None,
+                    2.0,
+                    [
+                        {"line_no": "2.1", "unit_price": 2.0},
+                        {"line_no": "3.1", "unit_price": 3.0},
+                    ],
+                ),
+            ]
+        ),
+    )
+
+    assert response["row_sources"] == [1, 2, 2]
+
+
+def test_a_row_is_not_merged_field_by_field(
+    row_spec, row_prompt, bundle, input_config
+):
+    """Rows append; taking the first non-null per column would blend pages."""
+    merged, _, sources = extraction.merge_page_candidates(
+        [
+            {"invoice_no": "A", "total_usd": None, "rows": [{"line_no": "1.1"}]},
+            {"invoice_no": None, "total_usd": 9.0, "rows": [{"line_no": "2.1"}]},
+        ],
+        row_spec,
+    )
+
+    assert merged["rows"] == [{"line_no": "1.1"}, {"line_no": "2.1"}]
+    assert sources == [1, 2]
+
+
+def test_a_spec_without_rows_still_merges_as_before(field_spec):
+    """The existing behaviour is untouched when no repeating group is asked for."""
+    merged, sources, row_sources = extraction.merge_page_candidates(
+        [{"invoice_no": "A"}, {"invoice_no": "B"}], field_spec
+    )
+
+    assert merged["invoice_no"] == "A"
+    assert sources["invoice_no"] == 1
+    assert row_sources == []
+
+
+def test_a_bad_row_fails_validation_without_being_repaired(
+    row_spec, row_prompt, bundle, input_config
+):
+    response = extraction.extract_document(
+        image_bytes=png_bytes(),
+        filename="one.png",
+        bundle=bundle,
+        field_spec=row_spec,
+        prompt=row_prompt,
+        input_config=input_config,
+        run_inference_fn=responder(
+            page_answer("INV-1", 1.0, [{"line_no": "1.1", "unit_price": "비쌈"}])
+        ),
+    )
+
+    assert response["status"] == extraction.STATUS_SCHEMA_VALIDATION_FAILED
+    assert response["prediction"] is None
+    assert response["candidate_fields"]["rows"] == [
+        {"line_no": "1.1", "unit_price": "비쌈"}
+    ]
+    errors = response["validation"]["row_errors"]
+    assert errors[0]["row"] == 1
+    assert errors[0]["type_errors"][0]["field"] == "unit_price"
+
+
+def test_an_empty_table_is_not_an_error(row_spec, row_prompt, bundle, input_config):
+    """A page with no line items is a fact about the page, not a failure."""
+    response = extraction.extract_document(
+        image_bytes=png_bytes(),
+        filename="one.png",
+        bundle=bundle,
+        field_spec=row_spec,
+        prompt=row_prompt,
+        input_config=input_config,
+        run_inference_fn=responder(page_answer("INV-1", 1.0, [])),
+    )
+
+    assert response["status"] == extraction.STATUS_OK
+    assert response["prediction"]["rows"] == []
+
+
+def test_a_prompt_without_a_rows_slot_is_refused(row_spec, prompt):
+    """Rendering would silently ask for no rows at all."""
+    with pytest.raises(extraction.ExtractionError, match="SCHEMA_ROWS_JSON"):
+        extraction.render_prompt(prompt, row_spec)
+
+
+def test_the_rows_shape_reaches_the_prompt(row_spec, row_prompt):
+    rendered = extraction.render_prompt(row_prompt, row_spec)
+
+    assert '"line_no": "string"' in rendered
+    assert '"unit_price": "number"' in rendered
+
+
+def test_a_spec_without_rows_renders_an_empty_array(field_spec, row_prompt):
+    rendered = extraction.render_prompt(row_prompt, field_spec)
+
+    assert "[]" in rendered

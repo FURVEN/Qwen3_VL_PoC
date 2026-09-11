@@ -1,0 +1,19 @@
+Extract the requested fields from the document image.
+
+Document fields and their expected types:
+{{SCHEMA_FIELDS_JSON}}
+
+Repeating rows. Each row of the table on the page becomes one object with
+exactly these keys:
+{{SCHEMA_ROWS_JSON}}
+
+Rules:
+- Return one flat JSON object with every document field key exactly once.
+- Put the rows in a "rows" key as an array, one object per row.
+- When no rows are requested above, return "rows": [].
+- When rows are requested but the page has none, return "rows": [].
+- Read rows only from the table itself. Notes and headings are not rows.
+- Use null when a value is absent or unreadable. Never invent one.
+- Do not add fields that are not listed.
+- Return only the JSON object without markdown or explanation.
+{{EXTRA_INSTRUCTION}}

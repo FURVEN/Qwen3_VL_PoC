@@ -137,6 +137,7 @@ def test_a_matching_candidate_validates(field_spec: config.FieldSpec) -> None:
         "missing_fields": [],
         "unexpected_fields": [],
         "type_errors": [],
+        "row_errors": [],
     }
 
 

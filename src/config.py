@@ -59,6 +59,9 @@ __all__ = [
     "WebConfig",
     "AppConfig",
     "INSTRUCTION_PLACEHOLDER",
+    "ROWS_PLACEHOLDER",
+    "ROWS_SECTION",
+    "ROWS_KEY",
     "find_placeholders",
     "sha256_file",
     "load_model_config",
@@ -114,6 +117,8 @@ WEB_REQUIRED_EVENT_CONCURRENCY: Final[int] = 1
 PROMPT_PLACEHOLDER: Final[str] = "{{SCHEMA_FIELDS_JSON}}"
 # Optional. Present when the prompt accepts a per-request instruction.
 INSTRUCTION_PLACEHOLDER: Final[str] = "{{EXTRA_INSTRUCTION}}"
+# Optional. Present when the prompt can ask for a repeating group (SPEC.md 9).
+ROWS_PLACEHOLDER: Final[str] = "{{SCHEMA_ROWS_JSON}}"
 _PLACEHOLDER_PATTERN: Final[re.Pattern[str]] = re.compile(r"\{\{[^{}]*\}\}")
 
 _SPLIT_SUM_TOLERANCE: Final[float] = 1e-9
@@ -190,13 +195,35 @@ class FieldSpec:
     instruction: str
     sha256: str
     source: str
+    rows: tuple[SchemaField, ...] = ()
 
     @property
     def field_names(self) -> tuple[str, ...]:
         return tuple(field.name for field in self.fields)
 
+    @property
+    def row_names(self) -> tuple[str, ...]:
+        return tuple(field.name for field in self.rows)
+
+    @property
+    def has_rows(self) -> bool:
+        """Whether the document carries a repeating group, such as line items.
+
+        A document field holds one value; a row field holds one value *per
+        row*. They are separate groups because merging differs: a header value
+        repeated on every page is taken once, while rows from each page are
+        appended (SPEC.md 10).
+        """
+        return bool(self.rows)
+
     def field(self, name: str) -> SchemaField | None:
         for candidate in self.fields:
+            if candidate.name == name:
+                return candidate
+        return None
+
+    def row_field(self, name: str) -> SchemaField | None:
+        for candidate in self.rows:
             if candidate.name == name:
                 return candidate
         return None
@@ -209,16 +236,37 @@ _OPTIONAL_WORDS: Final[frozenset[str]] = frozenset({"optional"})
 DEFAULT_FIELD_TYPE: Final[str] = "string"
 MAX_SPEC_FIELDS: Final[int] = 40
 MAX_INSTRUCTION_CHARS: Final[int] = 2000
+MAX_SPEC_ROWS: Final[int] = 20
+
+# The line that opens the repeating group, and the key the model returns it
+# under. A document field may not be called ROWS_KEY or the two would collide
+# in the one object the model writes.
+ROWS_SECTION: Final[str] = "[rows]"
+ROWS_KEY: Final[str] = "rows"
+_NEWLINE: Final[str] = chr(10)
 
 
 def _spec_identity(
-    fields: Sequence[SchemaField], document_type: str, instruction: str
+    fields: Sequence[SchemaField],
+    document_type: str,
+    instruction: str,
+    rows: Sequence[SchemaField] = (),
 ) -> str:
-    """A stable hash over everything that changes what the model is asked."""
+    """A stable hash over everything that changes what the model is asked.
+
+    Rows are appended under their own heading rather than mixed in, so moving a
+    field between the document group and the row group changes the identity: it
+    is a different question even when the names are the same.
+    """
     payload = "\n".join(
         f"{field.name}:{field.type}:{field.required}" for field in fields
     )
     material = f"{document_type}\n{payload}\n{instruction.strip()}"
+    if rows:
+        row_payload = _NEWLINE.join(
+            f"{field.name}:{field.type}:{field.required}" for field in rows
+        )
+        material = f"{material}{_NEWLINE}{ROWS_SECTION}{_NEWLINE}{row_payload}"
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
@@ -254,13 +302,23 @@ def parse_field_spec(
 
     errors: list[str] = []
     fields: list[SchemaField] = []
+    rows: list[SchemaField] = []
     seen: set[str] = set()
+    in_rows = False
 
     for number, raw in enumerate(text.splitlines(), start=1):
         line = raw.split("#", 1)[0].strip()
         if not line:
             continue
 
+        if line.lower() == ROWS_SECTION:
+            if in_rows:
+                errors.append(f"line {number}: {ROWS_SECTION} is given twice")
+            in_rows = True
+            seen = set()
+            continue
+
+        target = rows if in_rows else fields
         name, _, remainder = line.partition(":")
         name = name.strip()
         parts = [part.strip().lower() for part in remainder.split(",") if part.strip()]
@@ -273,6 +331,12 @@ def parse_field_spec(
             continue
         if name in seen:
             errors.append(f"line {number}: {name!r} is listed more than once")
+            continue
+        if not in_rows and name == ROWS_KEY:
+            errors.append(
+                f"line {number}: {ROWS_KEY!r} is reserved for the repeating group; "
+                "rename the field or list it under " + ROWS_SECTION
+            )
             continue
         seen.add(name)
 
@@ -290,19 +354,29 @@ def parse_field_spec(
                     f"line {number}: {part!r} is not understood; expected one of "
                     f"{sorted(SCHEMA_FIELD_TYPES)}, 'required' or 'optional'"
                 )
-        fields.append(SchemaField(name=name, type=field_type, required=required))
+        target.append(SchemaField(name=name, type=field_type, required=required))
 
-    if not fields and not errors:
+    if not fields and not rows and not errors:
         errors.append("no fields were given; list at least one field to extract")
+    if in_rows and not rows and not errors:
+        errors.append(
+            ROWS_SECTION + " was given with no fields under it; list the columns "
+            "of one row, or remove the section"
+        )
     if len(fields) > MAX_SPEC_FIELDS:
         errors.append(
             f"{len(fields)} fields exceeds the limit of {MAX_SPEC_FIELDS}; a very "
             "long list makes every field less reliable"
         )
+    if len(rows) > MAX_SPEC_ROWS:
+        errors.append(
+            f"{len(rows)} row fields exceeds the limit of {MAX_SPEC_ROWS}; a very "
+            "wide table makes every column less reliable"
+        )
     if errors:
         raise FieldSpecError("\n".join(errors))
 
-    digest = _spec_identity(fields, document_type, instruction)
+    digest = _spec_identity(fields, document_type, instruction, rows)
     return FieldSpec(
         fields=tuple(fields),
         document_type=document_type,
@@ -310,6 +384,7 @@ def parse_field_spec(
         instruction=instruction.strip(),
         sha256=digest,
         source=source,
+        rows=tuple(rows),
     )
 
 
@@ -325,7 +400,9 @@ def replace_instruction(field_spec: FieldSpec, instruction: str) -> FieldSpec:
             f"the extra instruction is {len(text)} characters; the limit is "
             f"{MAX_INSTRUCTION_CHARS}"
         )
-    digest = _spec_identity(field_spec.fields, field_spec.document_type, text)
+    digest = _spec_identity(
+        field_spec.fields, field_spec.document_type, text, field_spec.rows
+    )
     return FieldSpec(
         fields=field_spec.fields,
         document_type=field_spec.document_type,
@@ -333,18 +410,29 @@ def replace_instruction(field_spec: FieldSpec, instruction: str) -> FieldSpec:
         instruction=text,
         sha256=digest,
         source=field_spec.source,
+        rows=field_spec.rows,
     )
 
 
+def _field_line(field: SchemaField) -> str:
+    suffix = "" if field.type == DEFAULT_FIELD_TYPE else f": {field.type}"
+    if not field.required:
+        suffix = f"{suffix or ':' + ' ' + DEFAULT_FIELD_TYPE}, optional"
+    return f"{field.name}{suffix}"
+
+
 def field_spec_to_text(field_spec: FieldSpec) -> str:
-    """The editable text form of a spec, for prefilling the UI."""
-    lines = []
-    for field in field_spec.fields:
-        suffix = "" if field.type == DEFAULT_FIELD_TYPE else f": {field.type}"
-        if not field.required:
-            suffix = f"{suffix or ':' + ' ' + DEFAULT_FIELD_TYPE}, optional"
-        lines.append(f"{field.name}{suffix}")
-    return "\n".join(lines) + "\n"
+    """The editable text form of a spec, for prefilling the UI.
+
+    Round-trips through ``parse_field_spec``, including the ``[rows]`` section,
+    so what the box shows is exactly what produced the spec.
+    """
+    lines = [_field_line(field) for field in field_spec.fields]
+    if field_spec.rows:
+        lines.append("")
+        lines.append(ROWS_SECTION)
+        lines.extend(_field_line(field) for field in field_spec.rows)
+    return _NEWLINE.join(lines) + _NEWLINE
 
 
 @dataclass(frozen=True)
@@ -360,6 +448,11 @@ class PromptFile:
     def accepts_instruction(self) -> bool:
         """Whether this template has a slot for a per-request instruction."""
         return INSTRUCTION_PLACEHOLDER in self.text
+
+    @property
+    def accepts_rows(self) -> bool:
+        """Whether this template can ask the model for a repeating group."""
+        return ROWS_PLACEHOLDER in self.text
 
 
 @dataclass(frozen=True)
@@ -1079,7 +1172,7 @@ def load_prompt(path: Path) -> PromptFile:
         errors.append(f"{path}: prompt file is empty")
 
     placeholders = _PLACEHOLDER_PATTERN.findall(text)
-    known = {PROMPT_PLACEHOLDER, INSTRUCTION_PLACEHOLDER}
+    known = {PROMPT_PLACEHOLDER, INSTRUCTION_PLACEHOLDER, ROWS_PLACEHOLDER}
     unexpected = sorted({item for item in placeholders if item not in known})
     if unexpected:
         errors.append(
@@ -1091,6 +1184,11 @@ def load_prompt(path: Path) -> PromptFile:
         errors.append(
             f"{path}: must contain {PROMPT_PLACEHOLDER} exactly once, "
             f"found {occurrences}"
+        )
+    row_slots = placeholders.count(ROWS_PLACEHOLDER)
+    if row_slots > 1:
+        errors.append(
+            f"{path}: {ROWS_PLACEHOLDER} may appear at most once, found {row_slots}"
         )
     instruction_slots = placeholders.count(INSTRUCTION_PLACEHOLDER)
     if instruction_slots > 1:

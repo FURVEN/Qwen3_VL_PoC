@@ -792,3 +792,74 @@ def test_a_repeated_instruction_slot_is_rejected(sandbox: Path) -> None:
     with pytest.raises(config.ConfigError, match="at most once"):
         config.load_prompt(path)
 
+
+# --- The [rows] section (SPEC.md 9) ----------------------------------------
+
+
+def spec_text(*lines: str) -> str:
+    return "\n".join(lines)
+
+
+def test_fields_above_the_section_are_document_fields() -> None:
+    spec = config.parse_field_spec(
+        spec_text("invoice_no", "total: number", "[rows]", "line_no", "qty: integer")
+    )
+
+    assert spec.field_names == ("invoice_no", "total")
+    assert spec.row_names == ("line_no", "qty")
+    assert spec.has_rows is True
+
+
+def test_a_spec_without_the_section_has_no_rows() -> None:
+    spec = config.parse_field_spec("invoice_no")
+
+    assert spec.rows == ()
+    assert spec.has_rows is False
+
+
+def test_the_same_name_may_appear_in_both_groups() -> None:
+    """A document total and a row total are different questions."""
+    spec = config.parse_field_spec(spec_text("total: number", "[rows]", "total: number"))
+
+    assert spec.field_names == ("total",)
+    assert spec.row_names == ("total",)
+
+
+def test_moving_a_field_into_rows_changes_the_identity() -> None:
+    """Two results are only comparable when the identity matches (SPEC.md 9)."""
+    flat = config.parse_field_spec(spec_text("line_no", "qty: number"))
+    grouped = config.parse_field_spec(spec_text("[rows]", "line_no", "qty: number"))
+
+    assert flat.sha256 != grouped.sha256
+
+
+def test_a_field_named_rows_is_refused() -> None:
+    """It would collide with the array the model returns."""
+    with pytest.raises(config.FieldSpecError, match="reserved"):
+        config.parse_field_spec(spec_text("rows", "invoice_no"))
+
+
+def test_an_empty_section_is_refused() -> None:
+    with pytest.raises(config.FieldSpecError, match="no fields under it"):
+        config.parse_field_spec(spec_text("invoice_no", "[rows]"))
+
+
+def test_the_section_may_not_be_repeated() -> None:
+    with pytest.raises(config.FieldSpecError, match="given twice"):
+        config.parse_field_spec(
+            spec_text("invoice_no", "[rows]", "line_no", "[rows]", "qty")
+        )
+
+
+def test_only_row_fields_may_be_given() -> None:
+    """A table with no document fields is a legitimate request."""
+    spec = config.parse_field_spec(spec_text("[rows]", "line_no"))
+
+    assert spec.fields == ()
+    assert spec.row_names == ("line_no",)
+
+
+def test_too_many_row_fields_are_refused() -> None:
+    columns = [f"c{index}" for index in range(config.MAX_SPEC_ROWS + 1)]
+    with pytest.raises(config.FieldSpecError, match="row fields exceeds"):
+        config.parse_field_spec(spec_text("[rows]", *columns))

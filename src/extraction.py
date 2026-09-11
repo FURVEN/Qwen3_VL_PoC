@@ -36,6 +36,8 @@ from src import output_parser
 from src.config import (
     INSTRUCTION_PLACEHOLDER,
     PROMPT_PLACEHOLDER,
+    ROWS_KEY,
+    ROWS_PLACEHOLDER,
     FieldSpec,
     InputConfig,
     PromptFile,
@@ -125,6 +127,19 @@ def schema_fields_json(field_spec: FieldSpec) -> str:
     return json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False)
 
 
+def schema_rows_json(field_spec: FieldSpec) -> str:
+    """One row of the repeating group, as the prompt shows it.
+
+    Shown as a single object inside a list so the shape the model must produce
+    is unambiguous: an array of objects with exactly these keys, one per row on
+    the page. Empty when no repeating group was requested.
+    """
+    if not field_spec.has_rows:
+        return "[]"
+    payload = [{field.name: field.type for field in field_spec.rows}]
+    return json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False)
+
+
 def render_instruction(instruction: str) -> str:
     """The extra-instruction block, or nothing when none was given."""
     text = instruction.strip()
@@ -152,8 +167,14 @@ def render_prompt(prompt: PromptFile, field_spec: FieldSpec) -> str:
             f"{prompt.path}: an extra instruction was given but this template has "
             f"no {INSTRUCTION_PLACEHOLDER} slot, so the instruction would be lost"
         )
+    if field_spec.has_rows and not prompt.accepts_rows:
+        raise ExtractionError(
+            f"{prompt.path}: a [rows] group was requested but this template has no "
+            f"{ROWS_PLACEHOLDER} slot, so the model would never be asked for rows"
+        )
 
     rendered = prompt.text.replace(PROMPT_PLACEHOLDER, schema_fields_json(field_spec))
+    rendered = rendered.replace(ROWS_PLACEHOLDER, schema_rows_json(field_spec))
     rendered = rendered.replace(
         INSTRUCTION_PLACEHOLDER, render_instruction(field_spec.instruction)
     )
@@ -350,6 +371,7 @@ def _response(
     raw_response: str | None = None,
     pages: Sequence[Mapping[str, Any]] = (),
     field_sources: Mapping[str, int | None] | None = None,
+    row_sources: Sequence[int] | None = None,
     runtime: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a response in the fixed field order of the contract."""
@@ -371,6 +393,7 @@ def _response(
         "raw_response": raw_response,
         "pages": [dict(page) for page in pages],
         "field_sources": dict(field_sources) if field_sources is not None else None,
+        "row_sources": list(row_sources) if row_sources is not None else None,
         "model": dict(model) if model is not None else None,
         "runtime": dict(runtime) if runtime is not None else None,
     }
@@ -378,13 +401,18 @@ def _response(
 
 def merge_page_candidates(
     page_candidates: Sequence[Mapping[str, Any] | None], field_spec: FieldSpec
-) -> tuple[dict[str, Any] | None, dict[str, int | None]]:
+) -> tuple[dict[str, Any] | None, dict[str, int | None], list[int]]:
     """Combine per-page candidates into one document-level candidate.
 
     For each schema key the first non-null value wins, reading pages in order,
     which matches how a multi-page document repeats a header field or carries
     it only on the first page. ``field_sources`` records the page each value
     came from so nothing in the merged object is unexplained.
+
+    Rows are different: a table continues across pages rather than repeating,
+    so rows are appended in page order and ``row_sources`` records the page
+    each row came from. Taking the first non-null row array instead would
+    silently drop every page after the first.
 
     Keys are only present in the merge if some page produced them, and keys
     outside the schema are carried through rather than dropped, so schema
@@ -393,10 +421,11 @@ def merge_page_candidates(
     would otherwise validate and look like a successful extraction.
     """
     if not any(candidate is not None for candidate in page_candidates):
-        return None, {}
+        return None, {}, []
 
     merged: dict[str, Any] = {}
     sources: dict[str, int | None] = {}
+    row_sources: list[int] = []
 
     for name in field_spec.field_names:
         seen = False
@@ -413,16 +442,39 @@ def merge_page_candidates(
             merged[name] = value
             sources[name] = source
 
+    if field_spec.has_rows:
+        rows: list[Any] = []
+        seen_rows_key = False
+        for number, candidate in enumerate(page_candidates, start=1):
+            if candidate is None or ROWS_KEY not in candidate:
+                continue
+            seen_rows_key = True
+            page_rows = candidate[ROWS_KEY]
+            if not isinstance(page_rows, list):
+                # Not ours to repair. The first page that got the shape wrong
+                # is carried through so validation reports it (SPEC.md 10).
+                if not rows:
+                    merged[ROWS_KEY] = page_rows
+                    row_sources.clear()
+                    return merged, sources, row_sources
+                continue
+            rows.extend(page_rows)
+            row_sources.extend([number] * len(page_rows))
+        if seen_rows_key:
+            merged[ROWS_KEY] = rows
+
     for number, candidate in enumerate(page_candidates, start=1):
         if candidate is None:
             continue
         for key, value in candidate.items():
             if key in field_spec.field_names or key in merged:
                 continue
+            if field_spec.has_rows and key == ROWS_KEY:
+                continue
             merged[key] = value
             sources[key] = number
 
-    return merged, sources
+    return merged, sources, row_sources
 
 
 def input_error_response(
@@ -549,7 +601,7 @@ def extract_document(
         for number, image in enumerate(images, start=1)
     ]
 
-    merged, field_sources = merge_page_candidates(
+    merged, field_sources, row_sources = merge_page_candidates(
         [page["candidate_fields"] for page in pages], field_spec
     )
     runtime = _aggregate_runtime(started, pages)
@@ -601,12 +653,14 @@ def extract_document(
             candidate_fields=merged,
             validation=validation.as_dict(),
             field_sources=field_sources,
+            row_sources=row_sources,
         )
 
     prediction = {
         "document_id": document_id,
         "document_type": field_spec.document_type,
         "fields": {name: merged[name] for name in field_spec.field_names},
+        "rows": _prediction_rows(merged, field_spec),
         "warnings": warnings,
     }
     return _response(
@@ -619,7 +673,26 @@ def extract_document(
         validation=validation.as_dict(),
         prediction=prediction,
         field_sources=field_sources,
+        row_sources=row_sources,
     )
+
+
+def _prediction_rows(
+    merged: Mapping[str, Any], field_spec: FieldSpec
+) -> list[dict[str, Any]]:
+    """The validated rows, column ordered as requested.
+
+    Only reached once validation succeeded, so every row is an object with
+    exactly the requested keys. A spec without a repeating group gets an empty
+    list rather than a missing key, so the shape of ``prediction`` does not
+    depend on the request.
+    """
+    if not field_spec.has_rows:
+        return []
+    return [
+        {name: row[name] for name in field_spec.row_names}
+        for row in merged.get(ROWS_KEY, [])
+    ]
 
 
 def _extract_page(

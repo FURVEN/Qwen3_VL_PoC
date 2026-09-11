@@ -218,7 +218,22 @@ invoice_no              # no type given, so a string
 invoice_date
 total_amount: number    # string, integer, number, boolean
 # lines starting with # are ignored
+
+[rows]                  # everything below repeats, once per table row
+line_no
+description
+unit_price: number
 ```
+
+Fields above `[rows]` hold one value for the document; fields below hold one
+value per row, and the rows come back in `prediction.rows`. A repeating group
+needs a template with a `{{SCHEMA_ROWS_JSON}}` slot, which
+`prompts/extraction-v3.txt` has.
+
+Rows are the one thing merged differently across PDF pages: a table continues
+onto the next page rather than repeating, so rows are appended in page order
+and `row_sources` records the page each row came from. Document fields still
+take the first non-null value.
 
 A field the document does not have comes back as `null`; nothing has to be
 marked optional for that. `required` is never shown to the model, because it

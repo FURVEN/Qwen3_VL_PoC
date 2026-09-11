@@ -56,13 +56,21 @@ FIELDS_PLACEHOLDER: Final[str] = (
     "invoice_no\n"
     "invoice_date\n"
     "supplier\n"
-    "total_amount: number"
+    "total_amount: number\n"
+    "\n"
+    "[rows]\n"
+    "line_no\n"
+    "description\n"
+    "qty: number\n"
+    "unit_price: number"
 )
 
 FIELDS_HELP: Final[str] = (
     "한 줄에 필드 하나. 타입을 적지 않으면 문자열입니다. "
     "숫자는 `: number`, 정수는 `: integer`, 참/거짓은 `: boolean`으로 지정합니다. "
     "문서에 없는 값은 비어서(null) 돌아오니 따로 표시하지 않아도 됩니다. "
+    "품목표처럼 여러 줄이 반복되는 항목은 `[rows]` 아래에 적습니다. "
+    "`[rows]` 위는 문서당 하나, 아래는 행마다 하나입니다. "
     "`#`으로 시작하는 줄과 빈 줄은 무시합니다. "
     "필드 이름은 영문 소문자·숫자·밑줄만 쓸 수 있습니다(JSON 키가 됩니다)."
 )
@@ -104,6 +112,8 @@ class Display:
 
     summary: str
     prediction: dict[str, Any] | None
+    rows: list[list[Any]]
+    row_headers: list[str]
     details: dict[str, Any] | None
     pages: dict[str, Any] | None
     raw_response: str
@@ -145,6 +155,7 @@ def build_display(response: dict[str, Any], web_config: WebConfig) -> Display:
             "candidate_fields": response["candidate_fields"],
             "validation": response["validation"],
             "field_sources": response.get("field_sources"),
+            "row_sources": response.get("row_sources"),
         }
 
     pages: dict[str, Any] | None = None
@@ -181,14 +192,44 @@ def build_display(response: dict[str, Any], web_config: WebConfig) -> Display:
     if web_config.show_raw_response and response.get("raw_response"):
         raw = response["raw_response"]
 
+    headers, table = _row_table(response)
     return Display(
         summary="\n".join(lines),
         prediction=response["prediction"],
+        rows=table,
+        row_headers=headers,
         details=details,
         pages=pages,
         raw_response=raw,
         runtime=runtime,
     )
+
+
+def _row_table(response: dict[str, Any]) -> tuple[list[str], list[list[Any]]]:
+    """The repeating group as a table, with the page each row came from.
+
+    Read from the prediction, so only validated rows are shown; a failed
+    request shows nothing here and the raw output stays available below.
+    Values are passed through untouched - the table is a layout, not a
+    second interpretation of the answer.
+    """
+    prediction = response.get("prediction") or {}
+    rows = prediction.get("rows") or []
+    if not rows:
+        return [], []
+
+    columns = list(rows[0])
+    sources = response.get("row_sources") or []
+    multi_page = (response.get("source") or {}).get("page_count", 0) > 1
+
+    headers = ["#"] + columns + (["페이지"] if multi_page else [])
+    table: list[list[Any]] = []
+    for position, row in enumerate(rows, start=1):
+        line: list[Any] = [position] + [row.get(name) for name in columns]
+        if multi_page:
+            line.append(sources[position - 1] if position <= len(sources) else None)
+        table.append(line)
+    return headers, table
 
 
 def handle_upload(
@@ -345,6 +386,11 @@ def build_interface(
         )
         return (
             display.summary,
+            gr.Dataframe(
+                value=display.rows,
+                headers=display.row_headers or None,
+                visible=bool(display.rows),
+            ),
             display.prediction,
             display.details,
             display.pages,
@@ -397,6 +443,12 @@ def build_interface(
                 run = gr.Button("추출 실행", variant="primary")
             with gr.Column(scale=2):
                 summary = gr.Markdown(label="결과")
+                rows = gr.Dataframe(
+                    label="행 (테이블)",
+                    interactive=False,
+                    wrap=True,
+                    visible=False,
+                )
                 prediction = gr.JSON(label="추출 결과 (prediction)")
                 details = gr.JSON(label="모델 원본 값 · 검증 상세 · 출처 페이지")
                 pages = gr.JSON(label="페이지별 결과")
@@ -410,7 +462,7 @@ def build_interface(
         run.click(
             on_run,
             inputs=[upload, fields, instruction],
-            outputs=[summary, prediction, details, pages, raw, runtime],
+            outputs=[summary, rows, prediction, details, pages, raw, runtime],
             concurrency_limit=web_config.event_concurrency,
         )
 

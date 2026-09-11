@@ -16,9 +16,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any, Final, Mapping
+from typing import Any, Final, Mapping, Sequence
 
-from src.config import FieldSpec
+from src.config import ROWS_KEY, FieldSpec, SchemaField
 
 __all__ = [
     "WARNING_FENCE_REMOVED",
@@ -59,14 +59,51 @@ class TypeMismatch:
 
 
 @dataclass(frozen=True)
-class ValidationResult:
+class RowError:
+    """What is wrong with one row, identified by its position in the array.
+
+    Position is the only identifier available: rows have no key of their own,
+    and inventing one would mean deciding which column is the key.
+    """
+
+    row: int
+    problem: str
     missing_fields: tuple[str, ...] = ()
     unexpected_fields: tuple[str, ...] = ()
     type_errors: tuple[TypeMismatch, ...] = ()
 
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "row": self.row,
+            "problem": self.problem,
+            "missing_fields": list(self.missing_fields),
+            "unexpected_fields": list(self.unexpected_fields),
+            "type_errors": [
+                {
+                    "field": mismatch.field,
+                    "expected": mismatch.expected,
+                    "actual": mismatch.actual,
+                }
+                for mismatch in self.type_errors
+            ],
+        }
+
+
+@dataclass(frozen=True)
+class ValidationResult:
+    missing_fields: tuple[str, ...] = ()
+    unexpected_fields: tuple[str, ...] = ()
+    type_errors: tuple[TypeMismatch, ...] = ()
+    row_errors: tuple[RowError, ...] = ()
+
     @property
     def success(self) -> bool:
-        return not (self.missing_fields or self.unexpected_fields or self.type_errors)
+        return not (
+            self.missing_fields
+            or self.unexpected_fields
+            or self.type_errors
+            or self.row_errors
+        )
 
     def as_dict(self) -> dict[str, Any]:
         """The shape carried in the extraction response (SPEC.md 10)."""
@@ -81,6 +118,7 @@ class ValidationResult:
                 }
                 for mismatch in self.type_errors
             ],
+            "row_errors": [error.as_dict() for error in self.row_errors],
         }
 
 
@@ -165,12 +203,29 @@ def validate_candidate(
     """
     present = set(candidate)
     expected = set(field_spec.field_names)
+    if field_spec.has_rows:
+        # Reported by _row_errors instead, with the detail of which row failed.
+        expected.add(ROWS_KEY)
 
     missing = tuple(name for name in field_spec.field_names if name not in present)
     unexpected = tuple(sorted(present - expected))
 
+    mismatches = _type_errors(candidate, field_spec.fields)
+
+    return ValidationResult(
+        missing_fields=missing,
+        unexpected_fields=unexpected,
+        type_errors=mismatches,
+        row_errors=_row_errors(candidate, field_spec),
+    )
+
+
+def _type_errors(
+    candidate: Mapping[str, Any], schema_fields: Sequence[SchemaField]
+) -> tuple[TypeMismatch, ...]:
+    """Type mismatches in one object. ``null`` is always acceptable."""
     mismatches: list[TypeMismatch] = []
-    for schema_field in field_spec.fields:
+    for schema_field in schema_fields:
         if schema_field.name not in candidate:
             continue
         value = candidate[schema_field.name]
@@ -186,9 +241,48 @@ def validate_candidate(
             mismatches.append(
                 TypeMismatch(schema_field.name, schema_field.type, type(value).__name__)
             )
+    return tuple(mismatches)
 
-    return ValidationResult(
-        missing_fields=missing,
-        unexpected_fields=unexpected,
-        type_errors=tuple(mismatches),
-    )
+
+def _row_errors(
+    candidate: Mapping[str, Any], field_spec: FieldSpec
+) -> tuple[RowError, ...]:
+    """Check the repeating group, when one was asked for.
+
+    A spec without rows returns nothing here, and a ``rows`` key the spec did
+    not ask for is already reported as an unexpected field. Every row is
+    checked so one bad row does not hide the rest, and no row is dropped or
+    repaired - a row that fails is reported, not removed.
+    """
+    if not field_spec.has_rows:
+        return ()
+
+    value = candidate.get(ROWS_KEY)
+    if ROWS_KEY not in candidate:
+        return (RowError(row=0, problem="missing"),)
+    if not isinstance(value, list):
+        return (RowError(row=0, problem=f"not a list but {type(value).__name__}"),)
+
+    errors: list[RowError] = []
+    for position, row in enumerate(value, start=1):
+        if not isinstance(row, dict):
+            errors.append(
+                RowError(row=position, problem=f"not an object but {type(row).__name__}")
+            )
+            continue
+        present = set(row)
+        expected = set(field_spec.row_names)
+        missing = tuple(name for name in field_spec.row_names if name not in present)
+        unexpected = tuple(sorted(present - expected))
+        mismatches = _type_errors(row, field_spec.rows)
+        if missing or unexpected or mismatches:
+            errors.append(
+                RowError(
+                    row=position,
+                    problem="fields do not match the requested columns",
+                    missing_fields=missing,
+                    unexpected_fields=unexpected,
+                    type_errors=mismatches,
+                )
+            )
+    return tuple(errors)
