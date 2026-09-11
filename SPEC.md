@@ -222,7 +222,9 @@ Step 완료 근거 기준:
 확정 GPU 기준:
 
 - Phase 1 GPU 환경은 **RunPod NVIDIA L40S 48GB 1장**을 기본으로 한다. L40S는 48GB GDDR6 ECC와 BF16 Tensor 연산을 지원한다.
-- 8B BF16 Checkpoint는 약 17.5GB이므로 L40S 48GB는 Phase 1 단일 이미지 BF16 Baseline에 합리적인 여유가 있다. 다만 이미지 Pixel 수, Attention 구현, CUDA/PyTorch 버전에 따라 실제 Peak VRAM은 달라지므로 실행 성공이나 처리량을 사전에 보장하지 않는다.
+- L40S를 확보하지 못하면 **BF16을 지원하는 동급 48GB 단일 카드**로 대체할 수 있다. 확인된 대체 후보는 A40, L40, RTX 6000 Ada, A6000이다. 요구 조건은 VRAM 48GB 이상과 `torch.cuda.is_bf16_supported()` 통과 두 가지이며, 이를 만족하지 못하는 T4와 V100은 대체 대상이 아니다.
+- 대체 카드 실행 결과 중 **Peak VRAM은 VRAM 용량이 같으므로 L40S 결과와 비교 가능하다.** Inference Latency와 Throughput은 아키텍처가 달라 비교하지 않는다. 실행 장비는 Run Metadata의 GPU 이름으로 구분하며, Step 완료 근거로는 대체 카드 결과도 인정한다.
+- 8B BF16 Checkpoint는 약 17.5GB이므로 48GB 카드는 Phase 1 단일 이미지 BF16 Baseline에 합리적인 여유가 있다. 다만 이미지 Pixel 수, Attention 구현, CUDA/PyTorch 버전에 따라 실제 Peak VRAM은 달라지므로 실행 성공이나 처리량을 사전에 보장하지 않는다.
 - 실제 Peak VRAM은 Step 3에서 측정해 Run Metadata에 기록한다.
 - VRAM 부족 시 자동으로 양자화하지 않고 원인과 선택지를 보고한다.
 - `device_map: auto` 사용 시 로드 후 실제 Device Map을 검사한다. `allow_cpu_offload: false`인 Baseline에서 CPU 또는 Disk Offload가 발견되면 성공으로 처리하지 않는다.
@@ -239,7 +241,7 @@ Step 완료 근거 기준:
 - 장기 미사용 시 Pod와 Volume 보존 필요성을 별도로 확인한다.
 - Phase 1에서는 Inference/Test만 수행한다. "RunPod에서 학습"은 Phase 2 Spec과 승인이 생긴 이후의 조건부 계획이며 현재 명령이나 Training 코드를 만들지 않는다.
 
-하드웨어 사양 검증 기준일은 2026-09-02이며 [NVIDIA L40S 공식 사양](https://www.nvidia.com/en-gb/data-center/l40s/)을 기준으로 한다.
+하드웨어 사양 검증 기준일은 2026-09-02이며 [NVIDIA L40S 공식 사양](https://www.nvidia.com/en-gb/data-center/l40s/)을 기준으로 한다. 대체 카드는 48GB VRAM과 BF16 지원 두 조건으로만 판단한다.
 
 ---
 

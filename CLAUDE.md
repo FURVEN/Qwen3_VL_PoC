@@ -72,8 +72,9 @@ Phase 1 목표는 다음 범위에 한정한다.
 - 선택적 비교 모델: `Qwen/Qwen3-VL-4B-Instruct` (Config 교체로 실행 가능하면 충분, 필수 실행 아님)
 - 8B Base Model로 전체 Pipeline을 완성한다. Phase 1에서는 튜닝하지 않는다.
 - 4B 비교가 필요하면 동일 Prompt, Schema, Dataset, Generation Config로 실행한다.
-- Phase 1 GPU 기준 환경은 RunPod의 NVIDIA L40S 48GB 1장이다.
-- L40S 48GB에서도 이미지 Pixel 상한과 실제 Peak VRAM을 측정하고, 실행 성공이나 처리량을 사전에 보장하지 않는다.
+- Phase 1 GPU 기준 환경은 RunPod의 NVIDIA L40S 48GB 1장이다. L40S 물량을 확보하지 못하면 BF16을 지원하는 동급 48GB 단일 카드(A40, L40, RTX 6000 Ada, A6000)로 대체할 수 있다. BF16 미지원 카드(T4, V100)와 48GB 미만 카드는 대체 대상이 아니다.
+- 대체 카드는 VRAM이 같으므로 Peak VRAM 측정값은 비교 가능하지만 처리 시간과 Throughput은 비교하지 않는다. 실행 장비는 Run Metadata의 GPU 이름으로 구분한다.
+- 48GB에서도 이미지 Pixel 상한과 실제 Peak VRAM을 측정하고, 실행 성공이나 처리량을 사전에 보장하지 않는다.
 - Model ID와 설정은 YAML에서 관리한다.
 - Model ID를 여러 소스 파일에 하드코딩하지 않는다.
 - Qwen3-VL 공식 최소 요구사항은 `transformers>=4.57`이며 Phase 1 초기 Pin은 2026-09-02 기준 `transformers==5.16.1`, `gradio==6.26.0`이다. 실제 RunPod 호환 버전은 Smoke Test 후 Lockfile로 고정한다.
@@ -84,7 +85,7 @@ Phase 1 목표는 다음 범위에 한정한다.
 ## Execution Environment
 
 - 로컬 PC: 코드, Config, Prompt, Schema, 합성 데이터 생성기를 개발한다. CPU Unit Test(`pytest -q`)는 로컬 `requirements-local.lock.txt` 환경 결과를 GPU가 필요 없는 Step의 공식 완료 근거로 사용한다.
-- RunPod L40S 48GB: Model 다운로드, 8B BF16 GPU Smoke Test, 단일/Batch Inference, Peak VRAM 측정, Web UI 실제 모델 검증을 수행한다. GPU Step 착수 전 CPU Unit Test를 한 번 재실행해 로컬 결과와 차이를 확인한다. 두 환경의 결과가 다르면 어느 한쪽을 우선하지 않고 원인을 해소한 뒤 다시 확인하며, 그 전에는 관련 Step을 완료로 처리하지 않는다.
+- RunPod 48GB GPU(L40S 또는 동급): Model 다운로드, 8B BF16 GPU Smoke Test, 단일/Batch Inference, Peak VRAM 측정, Web UI 실제 모델 검증을 수행한다. GPU Step 착수 전 CPU Unit Test를 한 번 재실행해 로컬 결과와 차이를 확인한다. 두 환경의 결과가 다르면 어느 한쪽을 우선하지 않고 원인을 해소한 뒤 다시 확인하며, 그 전에는 관련 Step을 완료로 처리하지 않는다.
 - RunPod 작업은 기록된 Git Commit/Dirty 상태와 `requirements-runpod.lock.txt`를 기준으로 환경을 구성하고 Driver, CUDA, Python, Dependency 버전을 Run Metadata에 기록한다. Windows Local Lockfile과 RunPod CUDA Lockfile을 섞지 않는다. RunPod Lockfile은 Step 3에서 설치 성공 후 확정한다.
 - Phase 1에서는 학습하지 않는다. RunPod 학습은 Phase 2 LoRA SFT가 별도 승인된 이후에만 수행한다.
 
@@ -194,7 +195,7 @@ Phase 2 대비:
 pytest -q
 ```
 
-GPU Smoke Test는 RunPod L40S 48GB 환경에서 명시적으로 요청된 경우에만 실행한다.
+GPU Smoke Test는 RunPod 48GB GPU(L40S 또는 동급) 환경에서 명시적으로 요청된 경우에만 실행한다.
 
 ```bash
 pytest -q -m gpu

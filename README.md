@@ -88,7 +88,7 @@ GPU smoke tests are deselected by default through the `gpu` marker.
 | Work | Environment that counts |
 |---|---|
 | CPU unit tests for steps that need no model | Local, `requirements-local.lock.txt` |
-| Model load, inference, peak VRAM, UI against a real model | RunPod L40S 48GB, `requirements-runpod.lock.txt` |
+| Model load, inference, peak VRAM, UI against a real model | RunPod 48GB GPU, `requirements-runpod.lock.txt` |
 
 If the same CPU test disagrees between the two environments, neither result
 wins: the cause is resolved first, and the step stays open until then.

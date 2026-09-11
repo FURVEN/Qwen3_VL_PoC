@@ -1,7 +1,7 @@
 """GPU smoke tests (SPEC.md 19).
 
 Deselected by ``pytest -q`` and run explicitly with ``pytest -q -m gpu`` on the
-RunPod L40S. They download and load real weights, so they are the only tests
+RunPod 48GB GPU. They download and load real weights, so they are the only tests
 that need a GPU, a network and several minutes.
 
 Together they are the completion evidence for Step 3 and for the GPU half of
@@ -70,12 +70,24 @@ def image_bytes() -> bytes:
 # --- Step 3: model loading -------------------------------------------------
 
 
-def test_cuda_and_bfloat16_are_available() -> None:
+def test_the_gpu_meets_the_baseline_requirements() -> None:
+    """SPEC.md 3: 48GB and bfloat16, whether it is an L40S or an equivalent.
+
+    Checked before anything downloads weights, so an undersized or pre-Ampere
+    card fails in seconds rather than after 17.5GB.
+    """
     import torch
 
     assert torch.cuda.is_available(), "no CUDA device; this must run on the GPU pod"
     assert torch.cuda.is_bf16_supported(), "this GPU cannot do bfloat16"
-    print(f"\n[gpu] device: {torch.cuda.get_device_name(0)}")
+
+    total_gb = torch.cuda.get_device_properties(0).total_memory / 1024**3
+    assert total_gb >= 44, (
+        f"{torch.cuda.get_device_name(0)} has {total_gb:.1f} GB; the baseline needs a "
+        "48GB card (L40S, A40, L40, RTX 6000 Ada, A6000)"
+    )
+
+    print(f"\n[gpu] device: {torch.cuda.get_device_name(0)} ({total_gb:.1f} GB)")
     print(f"[gpu] torch {torch.__version__}, cuda {torch.version.cuda}")
 
 
