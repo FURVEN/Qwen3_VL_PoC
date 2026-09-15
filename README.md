@@ -4,6 +4,9 @@ Extracts a fixed set of fields from document images and PDFs with
 `Qwen/Qwen3-VL-8B-Instruct` and scores the result against synthetic ground
 truth. `SPEC.md` is the implementation specification; `CLAUDE.md` holds the
 working rules. This README documents what exists and how to run it.
+**`SETUP_GUIDE.md`** is the step-by-step runbook, in Korean, from unpacking
+the archive to a working Web UI on RunPod, with the checks at each gate and
+the problems already met along the way.
 
 **Synthetic-data results say nothing about accuracy on real business
 documents.** No pass/fail verdict is produced anywhere in this project.
@@ -115,7 +118,9 @@ text.
 
 ## Running on RunPod
 
-The GPU pod is where model weights, inference and the real UI live.
+The GPU pod is where model weights, inference and the real UI live. The
+ordered procedure with expected outputs is in `SETUP_GUIDE.md`; this section
+keeps only the rules.
 
 1. Sync the code with `git pull` or VS Code Remote SSH.
 2. Install the GPU stack and pin it. `requirements-runpod.lock.txt` does not
