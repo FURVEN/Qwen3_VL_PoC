@@ -75,6 +75,28 @@ def test_baseline_parses_resume_flags() -> None:
     assert args.artifacts_root == Path("artifacts")
 
 
+def test_resume_parses_without_config_arguments() -> None:
+    """SPEC.md 21: `baseline --run-id <RUN_ID> --resume` is the whole command."""
+    args = cli.build_parser().parse_args(["baseline", "--run-id", "run-1", "--resume"])
+
+    assert args.resume is True
+    assert args.config is None
+    assert args.prompt is None
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["baseline", *COMMON, "--instruction", "x"],
+        ["web", *COMMON, "--web-config", "configs/web.yaml", "--instruction", "x"],
+    ],
+)
+def test_only_infer_accepts_an_instruction(argv: list[str]) -> None:
+    """Elsewhere the flag would be parsed and then dropped silently (SPEC.md 9)."""
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(argv)
+
+
 def test_the_prompt_has_no_default() -> None:
     """SPEC.md 9: the prompt version must always be explicit."""
     with pytest.raises(SystemExit):

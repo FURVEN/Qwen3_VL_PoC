@@ -42,7 +42,7 @@ python -m venv .venv
 .venv/Scripts/python.exe -m pytest -q
 ```
 
-**기대값: `403 passed, 11 deselected`.** deselected는 GPU 전용 테스트다. 이 숫자를
+**기대값: `407 passed, 11 deselected`** (2026-09-29 기준). deselected는 GPU 전용 테스트다. 이 숫자를
 적어 두고 Pod에서 같은 숫자가 나오는지 9단계에서 비교한다.
 
 ## 2. RunPod 계정 준비 — Pod을 만들기 전에
@@ -284,6 +284,12 @@ OOM이 나도 자동으로 양자화하지 않는다. 로그를 보고 선택지
 Pod 터미널에서 띄운다. **`extraction-v3.txt`**여야 행(`[rows]`)이 동작한다. 첫 실행은
 모델 로드 때문에 몇 분 걸린다.
 
+> **주의:** v3로 띄운 화면에서 `[rows]` 없이 필드만 입력하면, 모델이 프롬프트대로
+> `"rows": []`를 돌려주고 검증기가 이를 요청하지 않은 필드로 보아
+> `schema_validation_failed`가 된다. 답이 맞아도 그렇다. 행이 필요 없는 문서는
+> `--prompt prompts/extraction-v2.txt`로 띄운다. 해결 방향은 `README.md` Open
+> questions에 있다.
+
 ```bash
 cd /workspace/Qwen3_VL_PoC && /workspace/venv/bin/python -m src.cli web --config configs/model-8b.yaml --schema configs/schema.yaml --prompt prompts/extraction-v3.txt --input-config configs/input.yaml --web-config configs/web.yaml
 ```
@@ -357,4 +363,6 @@ total_amount_usd: number
 | 배치가 lockfile 없다고 거부 | `requirements-runpod.lock.txt` 없음 | 8단계. Windows lockfile로 대체 불가 |
 | 첫 CPU 테스트에 `1 skipped` | 데이터셋 없음 | 10단계 후 재실행 |
 | `[rows]`를 썼는데 실행 거부 | 프롬프트에 `{{SCHEMA_ROWS_JSON}}` 없음 | `--prompt prompts/extraction-v3.txt` |
+| 값은 맞는데 `schema_validation_failed`, `unexpected_fields: ["rows"]` | v3 프롬프트에 `[rows]` 없는 필드 목록 | 12단계 주의. 행이 없으면 v2로 띄운다 |
+| `baseline --resume`이 `remove [...]`로 거부 | Resume에 `--config`·`--split` 등을 같이 넘김 | Resume은 Snapshot만 쓴다. `--run-id`와 `--resume`만 준다 |
 | 웹 터미널에서 `cat >>`가 다음 명령을 삼킴 | 붙여넣기 실패 후 다음 줄이 입력됨 | `Ctrl+Shift+V` 또는 우클릭으로 붙여넣기. 붙여넣은 뒤 Enter, Ctrl+D |

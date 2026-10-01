@@ -79,6 +79,25 @@ def run_baseline(
     if resume:
         if run_id is None:
             raise BaselineError("--resume requires --run-id")
+        # A resumed run reads all of these from its snapshots (SPEC.md 13).
+        # Refusing them beats ignoring them, which would let a caller believe
+        # an edited config had been applied.
+        ignored = {
+            "--config": model_config_path,
+            "--input-config": input_config_path,
+            "--schema": schema_path,
+            "--prompt": prompt_path,
+            "--dataset-config": dataset_config_path,
+            "--evaluation-config": evaluation_config_path,
+            "--manifest": manifest_path,
+            "--lockfile": lockfile_path,
+            "--split": split,
+        }
+        given = sorted(name for name, value in ignored.items() if value is not None)
+        if given:
+            raise BaselineError(
+                f"--resume reads every input from the run snapshots; remove {given}"
+            )
         return _resume(
             artifacts_root=artifacts_root,
             run_id=run_id,

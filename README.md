@@ -6,7 +6,9 @@ truth. `SPEC.md` is the implementation specification; `CLAUDE.md` holds the
 working rules. This README documents what exists and how to run it.
 **`SETUP_GUIDE.md`** is the step-by-step runbook, in Korean, from unpacking
 the archive to a working Web UI on RunPod, with the checks at each gate and
-the problems already met along the way.
+the problems already met along the way. **`HANDOVER.md`** is the starting
+point for someone taking over the project: reading order, current status with
+its evidence, the next tasks and the decisions still open.
 
 **Synthetic-data results say nothing about accuracy on real business
 documents.** No pass/fail verdict is produced anywhere in this project.
@@ -29,14 +31,19 @@ conditional follow-ups and are not started.
 | 8 | 4B config compatibility | Done | Local CPU tests |
 | 9 | Documentation | Done | — |
 
-Nothing has yet run against real model weights. Every number the pipeline can
-currently produce comes from a test substitute.
+No step that needs the GPU is closed. Commit `cbf5195` records that a real
+two-page invoice sent through the web UI exposed the repeating-rows limit, so
+the model has run on a pod at least once, but none of the Step 3 evidence was
+recorded in the repository: there is no
+`requirements-runpod.lock.txt`, no smoke-test output, no peak VRAM figure, and
+no batch run. Every metric in this repository still comes from a test
+substitute. `HANDOVER.md` lists what Step 3 has to record.
 
 ## Layout
 
 ```text
 configs/     model, input, schema, dataset, evaluation and web configs
-prompts/     the single prompt template; its filename is its version
+prompts/     prompt templates; each filename is its version (see below)
 assets/      the rendering font and its licence
 src/         the implementation, one module per responsibility
 scripts/     the synthetic dataset generator entry point
@@ -64,6 +71,24 @@ tests/       CPU unit tests plus the GPU smoke test
 `src/manifest.py` is not in the `SPEC.md` 14 file list. It exists because the
 generator, the batch runner and evaluation all need the same record contract,
 and duplicating it three times was the worse option.
+
+### Prompts
+
+A prompt file is hashed byte for byte and its filename is its version, so a
+template is never edited in place: a change is a new file.
+
+| File | Slots | Use it for |
+|---|---|---|
+| `extraction-v1.txt` | fields | The first template, with no instruction slot. Some tests still use it |
+| `extraction-v2.txt` | fields, instruction | Batch baselines and any flat field list. The `SPEC.md` 21 commands use it |
+| `extraction-v3.txt` | fields, rows, instruction | The web UI, only when the typed field list has a `[rows]` group |
+
+Do not use v3 with a flat field list. v3 tells the model to answer
+`"rows": []` when no rows were requested, and the validator, following
+`SPEC.md` 9, reports a `rows` key the specification did not ask for as an
+unexpected field. A model that follows the prompt therefore ends every
+document as `schema_validation_failed`, and a batch would score zero document
+accuracy. How to resolve this is an open question below.
 
 ## Local setup
 
@@ -188,6 +213,8 @@ python -m src.cli baseline --run-id RUN_ID --resume --retry-failed
 
 Resume takes every config, the prompt, the manifest and the split from the run
 directory snapshots, so a config edited since the run started cannot leak in.
+Passing `--config`, `--split` or any other input argument with `--resume` is
+refused rather than ignored.
 It refuses to continue if any snapshot no longer hashes to what the metadata
 recorded, and it reuses the recorded `resolved_revision` rather than resolving a
 mutable revision again. If the dataset has moved, point at the images with
@@ -371,9 +398,8 @@ Every batch run creates `artifacts/<run_id>/`:
 | `evaluation_errors.jsonl` | Every field mismatch, original and normalized |
 | `summary.md` | The same numbers as a readable report |
 
-`evaluation_errors.jsonl` is not in the `SPEC.md` 13 directory listing, but
-`SPEC.md` 12 requires evaluation to preserve original values, so it is written
-alongside the runner's `errors.jsonl`.
+`SPEC.md` 13 names the runner's ledger `attempt_errors.jsonl`; the code still
+writes `errors.jsonl` (see *Open questions*).
 
 ## How the metrics are defined
 
@@ -479,10 +505,16 @@ ground truth. The authoritative rules are in `SPEC.md` 4 and `CLAUDE.md`.
 
 ## Known limitations
 
-- **Nothing has run against real weights.** There is no evidence yet about
-  extraction quality, latency or VRAM. Every metric the pipeline can produce
-  today comes from a test substitute.
+- **No recorded run against real weights.** There is no evidence in the
+  repository about extraction quality, latency or VRAM. Every metric the
+  pipeline can produce today comes from a test substitute.
 - `requirements-runpod.lock.txt` does not exist yet; Step 3 produces it.
+- Step 3 also owes a note here on whether the Qwen3-VL chat template inserts a
+  default system prompt, and what it says (`SPEC.md` 18). The hash is already
+  recorded as `chat_template_hash`; the rendered text has not been inspected.
+- Row fields (`[rows]`) exist only in the web UI's typed field list. A saved
+  schema file cannot declare them, so `infer`, batch runs and evaluation stay
+  flat, and there is no row-level ground truth or metric.
 - DejaVu Sans has no Hangul glyphs. The current schema and labels are ASCII, so
   this does not bite. Korean text would need Noto Sans CJK KR added to
   `assets/fonts/` and selected through `generator.font.path`; the generator
@@ -506,14 +538,26 @@ ground truth. The authoritative rules are in `SPEC.md` 4 and `CLAUDE.md`.
 
 ## Open questions
 
+Where the code and `SPEC.md` disagree, the code was left as it is and the
+difference is listed here, because `CLAUDE.md` forbids settling it silently.
+
+- **v3 prompt with a flat field list.** See *Prompts* above. Either a new
+  template stops asking for `"rows": []` when no rows were requested, or
+  `SPEC.md` 9 is changed to accept an empty `rows` key. Until then use v2 for
+  flat lists.
+- **Runner error ledger name.** The code writes `errors.jsonl`; `SPEC.md` 13
+  and 18 call it `attempt_errors.jsonl`. The contents match the SPEC.
+- **Resume dataset flag.** The code has `--image-root`; `SPEC.md` 13 and 21
+  call it `--dataset-root`. The behaviour matches the SPEC: relative image
+  paths are re-based and every image hash is checked again.
+- `SPEC.md` 14 lists neither `prompts/extraction-v3.txt` nor
+  `src/manifest.py`. Confirm them as additions to the structure.
 - `configs/web.yaml` exposes `analytics_enabled`. It is false and validated as a
   boolean, but unlike host and share it is not forced, because `SPEC.md` 11 does
   not list it as a fixed value. Should it be forced?
 - The accepted normalization rule names are fixed in `src/config.py` from
   `SPEC.md` 12, because adding a rule means adding code. Confirm that reading.
 - Is a real 4B comparison run wanted, or is config compatibility enough?
-- `src/manifest.py` and `evaluation_errors.jsonl` are additions to the
-  `SPEC.md` structure. Confirm or reject them.
 
 ## Phase 2 and 3 extension points
 

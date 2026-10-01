@@ -482,6 +482,18 @@ def test_resume_needs_a_run_id(tmp_path) -> None:
         baseline_runner.run_baseline(artifacts_root=tmp_path, resume=True)
 
 
+def test_resume_refuses_config_arguments(tmp_path) -> None:
+    """SPEC.md 13: resume reads its inputs from snapshots, never the CLI."""
+    with pytest.raises(baseline_runner.BaselineError, match=r"remove \['--config', '--split'\]"):
+        baseline_runner.run_baseline(
+            artifacts_root=tmp_path,
+            run_id="run-1",
+            resume=True,
+            model_config_path=Path("configs/model-8b.yaml"),
+            split="test",
+        )
+
+
 def test_resume_needs_an_existing_run(tmp_path) -> None:
     with pytest.raises(baseline_runner.BaselineError, match="run directory not found"):
         baseline_runner.run_baseline(

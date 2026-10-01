@@ -36,12 +36,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_common_arguments(infer)
     infer.add_argument("--image", type=Path, required=True, help="image to extract")
+    # Only infer takes this. A batch reads it from the schema file's
+    # `instruction` key so the snapshot records it, and the web UI has its own
+    # input box; accepting it there would drop it silently (SPEC.md 9).
+    infer.add_argument(
+        "--instruction",
+        default=None,
+        help=(
+            "extra instruction for this run, or @path to read it from a file; "
+            "requires a prompt template with an {{EXTRA_INSTRUCTION}} slot"
+        ),
+    )
     infer.set_defaults(handler=cmd_infer)
 
     baseline = subparsers.add_parser(
         "baseline", help="run the model over a manifest split and store artifacts"
     )
-    _add_common_arguments(baseline)
+    # Not required here: a resumed run takes every config from its snapshots,
+    # and run_baseline itself checks what a new run needs (SPEC.md 13).
+    _add_common_arguments(baseline, required=False)
     baseline.add_argument("--dataset-config", type=Path, help="dataset config path")
     baseline.add_argument(
         "--evaluation-config", type=Path, help="evaluation config path"
@@ -95,26 +108,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
+def _add_common_arguments(
+    parser: argparse.ArgumentParser, *, required: bool = True
+) -> None:
     """Arguments shared by every command that runs the model."""
-    parser.add_argument("--config", type=Path, required=True, help="model config path")
-    parser.add_argument("--schema", type=Path, required=True, help="schema path")
+    parser.add_argument("--config", type=Path, required=required, help="model config path")
+    parser.add_argument("--schema", type=Path, required=required, help="schema path")
     parser.add_argument(
         "--prompt",
         type=Path,
-        required=True,
+        required=required,
         help="prompt template path; there is no default so the version is explicit",
     )
     parser.add_argument(
-        "--input-config", type=Path, required=True, help="input validation config path"
-    )
-    parser.add_argument(
-        "--instruction",
-        default=None,
-        help=(
-            "extra instruction for this run, or @path to read it from a file; "
-            "requires a prompt template with an {{EXTRA_INSTRUCTION}} slot"
-        ),
+        "--input-config", type=Path, required=required, help="input validation config path"
     )
 
 

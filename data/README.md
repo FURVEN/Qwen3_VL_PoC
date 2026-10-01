@@ -9,11 +9,13 @@ data/
 ├── README.md            committed
 └── synthetic/           generated, git-ignored
     ├── images/
-    └── manifest.jsonl
+    ├── manifest.jsonl
+    └── privacy_scan_report.json
 ```
 
-`scripts/generate_synthetic_dataset.py` creates `synthetic/` in Step 2. Until
-then the directory holds only a `.gitkeep`.
+`scripts/generate_synthetic_dataset.py` creates the contents of `synthetic/`.
+A fresh clone holds only a `.gitkeep`; generate the dataset before running a
+baseline (see the root `README.md`).
 
 ## Rules
 
