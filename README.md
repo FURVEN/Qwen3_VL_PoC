@@ -283,6 +283,71 @@ Gradio는 Handler가 받기 전에 업로드를 디스크에 임시로 저장하
 로그에는 Request ID, 확장자, Byte 크기, 처리 시간, 상태만 남기며 파일명, 이미지,
 추출 결과는 남기지 않는다.
 
+#### 로컬에서 화면만 확인 (모델 없음)
+
+위 `web` 명령은 모델부터 로드하므로 로컬에서 실행하지 않는다. 화면 배치나 문구만
+확인하려면 모델 없는 가짜 Bundle로 `web_app.launch()`를 직접 부른다. 저장소 기능이
+아니라 로컬 확인용 스크립트이므로 Git에서 제외되는 `.runtime/ui_preview.py`에 저장한다.
+
+```python
+"""Show the web UI locally without loading a model (layout check only)."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path.cwd()))
+
+from src import config, model_loader, web_app
+
+app = config.load_all(
+    model_config_path=Path("configs/model-8b.yaml"),
+    input_config_path=Path("configs/input.yaml"),
+    schema_path=Path("configs/schema.yaml"),
+    prompt_path=Path("prompts/extraction-v2.txt"),
+    web_config_path=Path("configs/web.yaml"),
+)
+
+# A bundle with no model: the screen builds, but an extraction cannot run.
+bundle = model_loader.ModelBundle(
+    model=None,
+    processor=None,
+    model_id=app.model.model.id,
+    requested_revision="preview",
+    resolved_revision="preview-no-model",
+    model_class="none",
+    processor_class="none",
+    dtype="none",
+    device="cpu",
+    device_map={},
+    cpu_or_disk_offload=False,
+    attn_implementation="none",
+    effective_generation_config={},
+    chat_template_sha256="none",
+    load_ms=0,
+)
+
+if __name__ == "__main__":
+    web_app.launch(
+        bundle=bundle,
+        default_field_spec=app.schema.to_field_spec(),
+        prompt=app.prompt,
+        input_config=app.input,
+        web_config=app.web,
+    )
+```
+
+저장소 루트에서 실행하고 `http://127.0.0.1:7860`을 연다. 종료는 `Ctrl+C`다.
+
+```bash
+.venv/Scripts/python.exe .runtime/ui_preview.py
+```
+
+필드 목록 파싱, 업로드 검증(확장자·크기·형식·해상도), Prompt 렌더링까지는 실제로
+동작한다. 추출을 실행하면 모델이 없으므로 `inference_error` /
+`inference_failed`("torch is required for inference")가 표시되는 것이 정상이다.
+`web.yaml`의 `127.0.0.1`, `share: false`, Temp 격리 설정은 그대로 적용된다. 실제
+추출 결과 확인은 RunPod에서만 한다.
+
 ### 4B 비교
 
 인자 하나만 바꾸고 나머지는 동일하게 유지한다.
